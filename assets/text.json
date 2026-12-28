@@ -6,8 +6,8 @@
   "edit_server": "Edit Server",
   "no_servers": "No servers saved yet.",
   "no_matches": "No matching servers.",
-  "empty_title": "No Active Session",
-  "empty_subtitle": "Select a server from the sidebar or press + to add one.",
+  "empty_title": "Welcome to LiteSSH",
+  "empty_subtitle": "Pick a server from the sidebar or add a new connection to begin.",
   "field_name": "Name",
   "field_host": "Host",
   "field_port": "Port",
@@ -38,7 +38,7 @@
   "snippet_name": "Title",
   "snippet_cmd": "Command",
   "btn_add_snippet": "Add",
-  "hint_shortcuts": "Right-click Paste  |  Ctrl+Shift+E Files  |  Ctrl+K Commands  |  Ctrl+Shift+C Copy",
+  "hint_shortcuts": "Ctrl+C Copy Selected  |  Right-Click Paste  |  Ctrl+Shift+E Files  |  Ctrl+K Commands",
   "fm_title": "Files",
   "fm_filter": "Filter files...",
   "fm_upload": "Upload",
@@ -58,5 +58,7 @@
   "fm_folder_name": "Folder name",
   "fm_file_name": "File name",
   "editor_save": "Save (Ctrl+S)",
-  "editor_close": "Close"
+  "editor_close": "Close",
+  "toast_copied": "Copied to clipboard",
+  "drop_upload_hint": "Drop files here to upload to current folder"
 }

@@ -146,7 +146,7 @@ pub async fn run_sftp_worker(
                     .canonicalize(".")
                     .await
                     .unwrap_or_else(|_| "/".to_string());
-                refresh_dir(client, &start_path, &state, &ctx, None).await;
+                refresh_dir(client, start_path.as_str(), &state, &ctx, None).await;
             }
             SftpCommand::List(path) => {
                 set_busy(&state, &ctx, "Loading...");
@@ -155,13 +155,13 @@ pub async fn run_sftp_worker(
                 } else {
                     path.trim().to_string()
                 };
-                refresh_dir(client, &target, &state, &ctx, None).await;
+                refresh_dir(client, target.as_str(), &state, &ctx, None).await;
             }
             SftpCommand::Upload {
                 local_paths,
                 remote_dir,
             } => {
-                let target_dir = resolve_dir(client, &remote_dir).await;
+                let target_dir = resolve_dir(client, remote_dir.as_str()).await;
                 let total = local_paths.len();
                 let mut uploaded = 0usize;
                 let mut last_err: Option<String> = None;
@@ -175,8 +175,8 @@ pub async fn run_sftp_worker(
                         &ctx,
                         &format!("Uploading ({}/{}) {}...", i + 1, total, file_name),
                     );
-                    let remote_path = join_remote_path(&target_dir, file_name);
-                    match upload_one(client, local_path, &remote_path).await {
+                    let remote_path = join_remote_path(target_dir.as_str(), file_name);
+                    match upload_one(client, local_path, remote_path.as_str()).await {
                         Ok(()) => uploaded += 1,
                         Err(e) => {
                             last_err = Some(e);
@@ -193,7 +193,7 @@ pub async fn run_sftp_worker(
                     } else {
                         format!("Uploaded {uploaded} files.")
                     };
-                    refresh_dir(client, &target_dir, &state, &ctx, Some(msg)).await;
+                    refresh_dir(client, target_dir.as_str(), &state, &ctx, Some(msg)).await;
                 }
             }
             SftpCommand::Download {
@@ -203,10 +203,10 @@ pub async fn run_sftp_worker(
                 let name = remote_path
                     .rsplit('/')
                     .next()
-                    .unwrap_or(&remote_path)
+                    .unwrap_or(remote_path.as_str())
                     .to_string();
                 set_busy(&state, &ctx, &format!("Downloading {name}..."));
-                match download_one(client, &remote_path, &local_path).await {
+                match download_one(client, remote_path.as_str(), &local_path).await {
                     Ok(()) => {
                         set_notice(&state, &ctx, format!("Saved {name}."));
                     }
@@ -220,13 +220,13 @@ pub async fn run_sftp_worker(
                 if clean.is_empty() {
                     continue;
                 }
-                let target = join_remote_path(&parent_dir, clean);
+                let target = join_remote_path(parent_dir.as_str(), clean);
                 set_busy(&state, &ctx, "Creating folder...");
-                match client.create_dir(&target).await {
+                match client.create_dir(target.as_str()).await {
                     Ok(()) => {
                         refresh_dir(
                             client,
-                            &parent_dir,
+                            parent_dir.as_str(),
                             &state,
                             &ctx,
                             Some(format!("Created {clean}.")),
@@ -241,13 +241,13 @@ pub async fn run_sftp_worker(
                 if clean.is_empty() {
                     continue;
                 }
-                let target = join_remote_path(&parent_dir, clean);
+                let target = join_remote_path(parent_dir.as_str(), clean);
                 set_busy(&state, &ctx, "Creating file...");
-                match create_empty_file(client, &target).await {
+                match create_empty_file(client, target.as_str()).await {
                     Ok(()) => {
                         refresh_dir(
                             client,
-                            &parent_dir,
+                            parent_dir.as_str(),
                             &state,
                             &ctx,
                             Some(format!("Created {clean}.")),
@@ -266,13 +266,13 @@ pub async fn run_sftp_worker(
                 if clean.is_empty() {
                     continue;
                 }
-                let new_path = join_remote_path(&parent_dir, clean);
+                let new_path = join_remote_path(parent_dir.as_str(), clean);
                 set_busy(&state, &ctx, "Renaming...");
-                match client.rename(&old_path, &new_path).await {
+                match client.rename(old_path.as_str(), new_path.as_str()).await {
                     Ok(()) => {
                         refresh_dir(
                             client,
-                            &parent_dir,
+                            parent_dir.as_str(),
                             &state,
                             &ctx,
                             Some(format!("Renamed to {clean}.")),
@@ -289,10 +289,10 @@ pub async fn run_sftp_worker(
             } => {
                 set_busy(&state, &ctx, "Deleting...");
                 let res = if is_dir {
-                    remove_dir_recursive(client, &path).await
+                    remove_dir_recursive(client, path.as_str()).await
                 } else {
                     client
-                        .remove_file(&path)
+                        .remove_file(path.as_str())
                         .await
                         .map_err(|e| format!("Delete failed: {e}"))
                 };
@@ -300,7 +300,7 @@ pub async fn run_sftp_worker(
                     Ok(()) => {
                         refresh_dir(
                             client,
-                            &parent_dir,
+                            parent_dir.as_str(),
                             &state,
                             &ctx,
                             Some("Deleted.".to_string()),
@@ -312,7 +312,7 @@ pub async fn run_sftp_worker(
             }
             SftpCommand::ReadFile { path, name } => {
                 set_busy(&state, &ctx, &format!("Opening {name}..."));
-                match read_text_file(client, &path).await {
+                match read_text_file(client, path.as_str()).await {
                     Ok(content) => {
                         if let Ok(mut st) = state.lock() {
                             st.loading = false;
@@ -335,12 +335,12 @@ pub async fn run_sftp_worker(
                 content,
             } => {
                 set_busy(&state, &ctx, "Saving file...");
-                match write_text_file(client, &path, &content).await {
+                match write_text_file(client, path.as_str(), content.as_str()).await {
                     Ok(()) => {
-                        let name = path.rsplit('/').next().unwrap_or(&path);
+                        let name = path.rsplit('/').next().unwrap_or(path.as_str());
                         refresh_dir(
                             client,
-                            &parent_dir,
+                            parent_dir.as_str(),
                             &state,
                             &ctx,
                             Some(format!("Saved {name}.")),
@@ -390,7 +390,7 @@ async fn refresh_dir(
         .await
         .unwrap_or_else(|_| path.to_string());
 
-    match list_entries(client, &resolved).await {
+    match list_entries(client, resolved.as_str()).await {
         Ok(entries) => {
             if let Ok(mut st) = state.lock() {
                 st.current_path = resolved;
@@ -426,7 +426,7 @@ async fn list_entries(client: &SftpSession, path: &str) -> Result<Vec<RemoteEntr
         if name == "." || name == ".." {
             continue;
         }
-        let full_path = join_remote_path(path, &name);
+        let full_path = join_remote_path(path, name.as_str());
         let ft = entry.file_type();
         let is_symlink = ft.is_symlink();
         let mut is_dir = ft.is_dir();
@@ -435,7 +435,7 @@ async fn list_entries(client: &SftpSession, path: &str) -> Result<Vec<RemoteEntr
         let permissions = meta.permissions.unwrap_or(0);
 
         if is_symlink {
-            if let Ok(target_meta) = client.metadata(&full_path).await {
+            if let Ok(target_meta) = client.metadata(full_path.as_str()).await {
                 let mode = target_meta.permissions.unwrap_or(0);
                 if (mode & 0o170000) == 0o040000 {
                     is_dir = true;
@@ -569,7 +569,7 @@ async fn remove_dir_recursive(client: &SftpSession, root: &str) -> Result<(), St
     while let Some(dir) = stack.pop() {
         dirs_to_remove.push(dir.clone());
         let entries = client
-            .read_dir(&dir)
+            .read_dir(dir.as_str())
             .await
             .map_err(|e| format!("Read dir failed: {e}"))?;
         for entry in entries {
@@ -577,12 +577,12 @@ async fn remove_dir_recursive(client: &SftpSession, root: &str) -> Result<(), St
             if name == "." || name == ".." {
                 continue;
             }
-            let full = join_remote_path(&dir, &name);
+            let full = join_remote_path(dir.as_str(), name.as_str());
             if entry.file_type().is_dir() {
                 stack.push(full);
             } else {
                 client
-                    .remove_file(&full)
+                    .remove_file(full.as_str())
                     .await
                     .map_err(|e| format!("Delete file failed: {e}"))?;
             }
@@ -591,7 +591,7 @@ async fn remove_dir_recursive(client: &SftpSession, root: &str) -> Result<(), St
 
     for dir in dirs_to_remove.into_iter().rev() {
         client
-            .remove_dir(&dir)
+            .remove_dir(dir.as_str())
             .await
             .map_err(|e| format!("Delete folder failed: {e}"))?;
     }

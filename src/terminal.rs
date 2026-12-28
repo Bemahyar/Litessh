@@ -34,6 +34,48 @@ pub struct TerminalInput {
     pub copy_requested: bool,
 }
 
+pub fn word_selection_at(screen: &vt100::Screen, cell: CellPos) -> Option<Selection> {
+    let (rows, cols) = screen.size();
+    if cell.row >= rows || cell.col >= cols {
+        return None;
+    }
+
+    let is_word = |col: u16| -> bool {
+        screen
+            .cell(cell.row, col)
+            .map(|c| {
+                let s = c.contents();
+                !s.is_empty() && !s.chars().all(|ch| ch.is_whitespace())
+            })
+            .unwrap_or(false)
+    };
+
+    if !is_word(cell.col) {
+        return None;
+    }
+
+    let mut start_col = cell.col;
+    while start_col > 0 && is_word(start_col - 1) {
+        start_col -= 1;
+    }
+
+    let mut end_col = cell.col;
+    while end_col + 1 < cols && is_word(end_col + 1) {
+        end_col += 1;
+    }
+
+    Some(Selection {
+        start: CellPos {
+            row: cell.row,
+            col: start_col,
+        },
+        end: CellPos {
+            row: cell.row,
+            col: end_col,
+        },
+    })
+}
+
 pub fn build_layout_job(
     screen: &vt100::Screen,
     font_id: FontId,
@@ -190,56 +232,56 @@ fn ansi_color(color: vt100::Color, default: Color32, dark: bool) -> Color32 {
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
         vt100::Color::Idx(idx) => match idx {
             0 => if dark {
-                Color32::from_rgb(36, 36, 44)
+                Color32::from_rgb(38, 40, 50)
             } else {
-                Color32::from_rgb(30, 30, 36)
+                Color32::from_rgb(30, 32, 40)
             },
             1 => if dark {
-                Color32::from_rgb(255, 95, 86)
+                Color32::from_rgb(248, 113, 113)
             } else {
                 Color32::from_rgb(206, 48, 44)
             },
             2 => if dark {
-                Color32::from_rgb(56, 212, 108)
+                Color32::from_rgb(74, 222, 128)
             } else {
-                Color32::from_rgb(26, 146, 68)
+                Color32::from_rgb(22, 146, 68)
             },
             3 => if dark {
-                Color32::from_rgb(255, 206, 68)
+                Color32::from_rgb(250, 204, 21)
             } else {
                 Color32::from_rgb(176, 122, 10)
             },
             4 => if dark {
-                Color32::from_rgb(66, 160, 255)
+                Color32::from_rgb(96, 165, 250)
             } else {
-                Color32::from_rgb(18, 104, 212)
+                Color32::from_rgb(29, 78, 216)
             },
             5 => if dark {
-                Color32::from_rgb(208, 126, 242)
+                Color32::from_rgb(192, 132, 252)
             } else {
-                Color32::from_rgb(152, 58, 196)
+                Color32::from_rgb(147, 51, 234)
             },
             6 => if dark {
-                Color32::from_rgb(80, 214, 224)
+                Color32::from_rgb(34, 211, 238)
             } else {
-                Color32::from_rgb(16, 138, 152)
+                Color32::from_rgb(8, 145, 178)
             },
             7 => if dark {
-                Color32::from_rgb(218, 220, 228)
+                Color32::from_rgb(220, 224, 234)
             } else {
-                Color32::from_rgb(96, 98, 110)
+                Color32::from_rgb(96, 102, 118)
             },
-            8 => Color32::from_rgb(112, 114, 128),
-            9 => Color32::from_rgb(255, 118, 112),
-            10 => Color32::from_rgb(94, 230, 140),
-            11 => Color32::from_rgb(255, 224, 108),
-            12 => Color32::from_rgb(110, 184, 255),
-            13 => Color32::from_rgb(226, 156, 252),
-            14 => Color32::from_rgb(116, 232, 242),
+            8 => Color32::from_rgb(112, 118, 134),
+            9 => Color32::from_rgb(252, 165, 165),
+            10 => Color32::from_rgb(134, 239, 172),
+            11 => Color32::from_rgb(253, 224, 71),
+            12 => Color32::from_rgb(147, 197, 253),
+            13 => Color32::from_rgb(216, 180, 254),
+            14 => Color32::from_rgb(103, 232, 249),
             15 => if dark {
-                Color32::from_rgb(248, 249, 252)
+                Color32::from_rgb(248, 250, 252)
             } else {
-                Color32::from_rgb(20, 20, 26)
+                Color32::from_rgb(18, 20, 26)
             },
             16..=231 => {
                 let v = idx - 16;
@@ -257,13 +299,18 @@ fn ansi_color(color: vt100::Color, default: Color32, dark: bool) -> Color32 {
     }
 }
 
-pub fn collect_input_bytes(ctx: &egui::Context) -> TerminalInput {
+pub fn collect_input_bytes(ctx: &egui::Context, has_selection: bool) -> TerminalInput {
     let mut out = Vec::new();
     let mut copy_requested = false;
+    let mut saw_copy_event = false;
+    let mut saw_ctrl_c_key = false;
     let (events, modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
 
     for event in events {
         match event {
+            Event::Copy => {
+                saw_copy_event = true;
+            }
             Event::Text(text) => {
                 if (!modifiers.ctrl || modifiers.alt) && !modifiers.command {
                     out.extend_from_slice(text.as_bytes());
@@ -281,6 +328,10 @@ pub fn collect_input_bytes(ctx: &egui::Context) -> TerminalInput {
             } => {
                 if key_mod.ctrl && key_mod.shift && key == Key::C {
                     copy_requested = true;
+                    continue;
+                }
+                if key_mod.ctrl && !key_mod.shift && key == Key::C {
+                    saw_ctrl_c_key = true;
                     continue;
                 }
                 if key_mod.ctrl && key_mod.shift && key == Key::E {
@@ -326,6 +377,14 @@ pub fn collect_input_bytes(ctx: &egui::Context) -> TerminalInput {
                 }
             }
             _ => {}
+        }
+    }
+
+    if saw_copy_event || saw_ctrl_c_key {
+        if has_selection {
+            copy_requested = true;
+        } else {
+            out.push(3);
         }
     }
 

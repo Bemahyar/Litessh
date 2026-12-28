@@ -3,11 +3,13 @@ use crate::i18n::TextConfig;
 use crate::sftp::{format_size, parent_remote_path, FileManagerState, SftpCommand};
 use crate::ssh::{SessionStatus, TerminalSession};
 use crate::terminal::{
-    build_layout_job, collect_input_bytes, extract_selected_text, CellPos, Selection,
+    build_layout_job, collect_input_bytes, extract_selected_text, word_selection_at, CellPos,
+    Selection,
 };
-use crate::theme::{apply_theme, Palette};
+use crate::theme::{apply_theme, load_system_fonts, Palette};
 use egui::{Color32, FontId, Frame, Key, Margin, PointerButton, RichText, Rounding, Stroke, Vec2};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
@@ -114,12 +116,14 @@ pub struct LiteSshApp {
     fm_hovered_row: Option<usize>,
     fm_dialog: Option<FmDialog>,
     editor: Option<EditorState>,
+    toast: Option<(String, Instant)>,
     form: ServerForm,
 }
 
 impl LiteSshApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Handle, text: TextConfig) -> Self {
         let config = AppConfig::load();
+        load_system_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, config.dark_mode);
 
         Self {
@@ -146,6 +150,7 @@ impl LiteSshApp {
             fm_hovered_row: None,
             fm_dialog: None,
             editor: None,
+            toast: None,
             form: ServerForm::default(),
         }
     }
@@ -155,6 +160,10 @@ impl LiteSshApp {
             || self.show_palette
             || self.fm_dialog.is_some()
             || self.editor.is_some()
+    }
+
+    fn set_toast(&mut self, msg: String) {
+        self.toast = Some((msg, Instant::now()));
     }
 
     fn open_new_modal(&mut self) {
@@ -293,6 +302,17 @@ impl LiteSshApp {
         self.config.save();
     }
 
+    fn copy_to_system_clipboard(&mut self, ctx: &egui::Context, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(text.clone());
+        }
+        ctx.copy_text(text);
+        self.set_toast(self.text.toast_copied.clone());
+    }
+
     fn handle_action(&mut self, ctx: &egui::Context, action: UiAction) {
         match action {
             UiAction::Connect(idx) => {
@@ -370,15 +390,13 @@ impl LiteSshApp {
                 self.config.save();
             }
             UiAction::CopySelection(idx) => {
-                if let Some(session) = self.sessions.get_mut(idx) {
-                    if let Some(sel) = session.selection.take() {
-                        if let Ok(p) = session.parser.lock() {
-                            let selected = extract_selected_text(p.screen(), sel);
-                            if !selected.is_empty() {
-                                ctx.copy_text(selected);
-                            }
-                        }
-                    }
+                let extracted = self.sessions.get_mut(idx).and_then(|session| {
+                    let sel = session.selection.take()?;
+                    let p = session.parser.lock().ok()?;
+                    Some(extract_selected_text(p.screen(), sel))
+                });
+                if let Some(text) = extracted {
+                    self.copy_to_system_clipboard(ctx, text);
                 }
             }
             UiAction::PasteClipboard(idx) => {
@@ -453,7 +471,7 @@ impl LiteSshApp {
                 }
             }
             UiAction::FmCopyPath(path) => {
-                ctx.copy_text(path);
+                self.copy_to_system_clipboard(ctx, path);
             }
             UiAction::FmOpenDialog(dialog) => {
                 self.fm_dialog = Some(dialog);
@@ -462,10 +480,59 @@ impl LiteSshApp {
     }
 }
 
+fn server_initials(name: &str) -> String {
+    let chars: Vec<char> = name
+        .split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .take(2)
+        .collect();
+    if chars.is_empty() {
+        "S".to_string()
+    } else if chars.len() == 1 {
+        name.chars().take(2).collect::<String>().to_uppercase()
+    } else {
+        chars.into_iter().collect::<String>().to_uppercase()
+    }
+}
+
+fn entry_badge(name: &str, is_dir: bool, is_symlink: bool, p: &Palette) -> (&'static str, Color32) {
+    if is_dir {
+        return ("DIR", p.accent);
+    }
+    if is_symlink {
+        return ("LNK", p.purple);
+    }
+    let lower = name.to_lowercase();
+    if lower.ends_with(".sh") || lower.ends_with(".bash") || lower.ends_with(".py") {
+        ("SRC", p.ok)
+    } else if lower.ends_with(".json")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".conf")
+        || lower == ".env"
+        || lower.ends_with(".env")
+    {
+        ("CFG", p.warn)
+    } else {
+        ("DOC", p.text_secondary)
+    }
+}
+
 impl eframe::App for LiteSshApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let p = Palette::for_mode(self.config.dark_mode);
         let mut pending_action: Option<UiAction> = None;
+
+        if let Some((_, at)) = &self.toast {
+            if at.elapsed() > Duration::from_secs(2) {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+
+        let is_dragging_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         if let Some(active_idx) = self.active_tab {
             let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -568,14 +635,29 @@ impl eframe::App for LiteSshApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(&self.text.btn_sidebar).size(12.5))
-                                .fill(if self.show_sidebar {
-                                    p.bg_tab_active
+                            egui::Button::new(
+                                RichText::new(&self.text.btn_sidebar)
+                                    .color(if self.show_sidebar {
+                                        p.accent
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .size(12.5),
+                            )
+                            .fill(if self.show_sidebar {
+                                p.accent_soft
+                            } else {
+                                p.bg_card
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if self.show_sidebar {
+                                    p.accent
                                 } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::new(1.0, p.border))
-                                .rounding(Rounding::same(8.0)),
+                                    p.border
+                                },
+                            ))
+                            .rounding(Rounding::same(8.0)),
                         )
                         .clicked()
                     {
@@ -607,11 +689,11 @@ impl eframe::App for LiteSshApp {
                                         Stroke::NONE
                                     };
 
-                                    Frame::none()
+                                    let tab_frame = Frame::none()
                                         .fill(tab_bg)
                                         .stroke(tab_stroke)
-                                        .rounding(Rounding::same(8.0))
-                                        .inner_margin(Margin::symmetric(10.0, 4.0))
+                                        .rounding(Rounding::same(9.0))
+                                        .inner_margin(Margin::symmetric(11.0, 5.0))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 let (dot_rect, _) = ui.allocate_exact_size(
@@ -669,6 +751,15 @@ impl eframe::App for LiteSshApp {
                                                 }
                                             });
                                         });
+
+                                    if is_active {
+                                        let r = tab_frame.response.rect;
+                                        ui.painter().hline(
+                                            (r.left() + 10.0)..=(r.right() - 10.0),
+                                            r.bottom() - 1.0,
+                                            Stroke::new(2.0, p.accent),
+                                        );
+                                    }
                                 }
                             });
                         });
@@ -695,7 +786,7 @@ impl eframe::App for LiteSshApp {
 
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("A+").size(12.0))
+                                egui::Button::new(RichText::new("A+").size(11.5))
                                     .fill(p.bg_card)
                                     .stroke(Stroke::new(1.0, p.border))
                                     .rounding(Rounding::same(8.0)),
@@ -707,7 +798,7 @@ impl eframe::App for LiteSshApp {
 
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("A-").size(12.0))
+                                egui::Button::new(RichText::new("A-").size(11.5))
                                     .fill(p.bg_card)
                                     .stroke(Stroke::new(1.0, p.border))
                                     .rounding(Rounding::same(8.0)),
@@ -733,7 +824,10 @@ impl eframe::App for LiteSshApp {
                                 } else {
                                     p.bg_card
                                 })
-                                .stroke(Stroke::new(1.0, p.border))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if self.show_files { p.accent } else { p.border },
+                                ))
                                 .rounding(Rounding::same(8.0)),
                             )
                             .clicked()
@@ -757,7 +851,14 @@ impl eframe::App for LiteSshApp {
                                 } else {
                                     p.bg_card
                                 })
-                                .stroke(Stroke::new(1.0, p.border))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if self.show_palette {
+                                        p.accent
+                                    } else {
+                                        p.border
+                                    },
+                                ))
                                 .rounding(Rounding::same(8.0)),
                             )
                             .clicked()
@@ -770,7 +871,7 @@ impl eframe::App for LiteSshApp {
                 ui.painter().hline(
                     rect.x_range(),
                     rect.bottom() + 8.0,
-                    Stroke::new(1.0, p.border),
+                    Stroke::new(1.0, p.border_subtle),
                 );
             });
 
@@ -785,7 +886,7 @@ impl eframe::App for LiteSshApp {
                 ui.painter().hline(
                     rect.x_range(),
                     rect.top() - 5.0,
-                    Stroke::new(1.0, p.border),
+                    Stroke::new(1.0, p.border_subtle),
                 );
 
                 ui.horizontal(|ui| {
@@ -831,7 +932,7 @@ impl eframe::App for LiteSshApp {
                                         )
                                         .fill(p.accent)
                                         .stroke(Stroke::NONE)
-                                        .rounding(Rounding::same(5.0)),
+                                        .rounding(Rounding::same(6.0)),
                                     )
                                     .clicked()
                                 {
@@ -844,6 +945,16 @@ impl eframe::App for LiteSshApp {
                                 ui.label(
                                     RichText::new(format!("Scroll +{}", session.scrollback))
                                         .color(p.accent)
+                                        .size(11.5),
+                                );
+                            }
+
+                            if let Some((toast_msg, _)) = &self.toast {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(toast_msg)
+                                        .color(p.ok)
+                                        .strong()
                                         .size(11.5),
                                 );
                             }
@@ -865,6 +976,10 @@ impl eframe::App for LiteSshApp {
                             );
                         }
                     } else {
+                        if let Some((toast_msg, _)) = &self.toast {
+                            ui.label(RichText::new(toast_msg).color(p.ok).strong().size(11.5));
+                            ui.separator();
+                        }
                         ui.label(
                             RichText::new(&self.text.hint_shortcuts)
                                 .color(p.text_secondary)
@@ -876,9 +991,9 @@ impl eframe::App for LiteSshApp {
 
         if self.show_sidebar {
             egui::SidePanel::left("sidebar")
-                .default_width(240.0)
-                .min_width(190.0)
-                .max_width(340.0)
+                .default_width(252.0)
+                .min_width(205.0)
+                .max_width(350.0)
                 .resizable(true)
                 .frame(
                     Frame::none()
@@ -892,7 +1007,12 @@ impl eframe::App for LiteSshApp {
                             RichText::new(&self.text.servers)
                                 .color(p.text_primary)
                                 .strong()
-                                .size(14.5),
+                                .size(15.0),
+                        );
+                        ui.label(
+                            RichText::new(format!("{}", self.config.servers.len()))
+                                .color(p.text_secondary)
+                                .size(12.0),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -914,7 +1034,7 @@ impl eframe::App for LiteSshApp {
                         });
                     });
 
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.server_search)
                             .hint_text(&self.text.search_servers)
@@ -948,55 +1068,81 @@ impl eframe::App for LiteSshApp {
                                     shown += 1;
 
                                     let is_hovered = self.hovered_server == Some(idx);
-                                    let card_bg = if is_hovered {
-                                        p.bg_card_hover
-                                    } else {
-                                        p.bg_card
-                                    };
-                                    let card_border = if is_hovered { p.accent } else { p.border };
-
                                     let is_connected = self.sessions.iter().any(|s| {
                                         s.profile.id == srv.id
                                             && s.status() == SessionStatus::Connected
                                     });
 
+                                    let card_bg = if is_hovered {
+                                        p.bg_card_hover
+                                    } else {
+                                        p.bg_card
+                                    };
+                                    let card_border = if is_hovered {
+                                        p.accent
+                                    } else if is_connected {
+                                        p.ok
+                                    } else {
+                                        p.border_subtle
+                                    };
+
                                     Frame::none()
                                         .fill(card_bg)
                                         .stroke(Stroke::new(1.0, card_border))
-                                        .rounding(Rounding::same(10.0))
+                                        .rounding(Rounding::same(11.0))
                                         .inner_margin(Margin::symmetric(10.0, 9.0))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             let resp = ui
-                                                .vertical(|ui| {
-                                                    ui.horizontal(|ui| {
-                                                        if is_connected {
-                                                            let (d, _) = ui.allocate_exact_size(
-                                                                Vec2::splat(7.0),
-                                                                egui::Sense::hover(),
-                                                            );
-                                                            ui.painter().circle_filled(
-                                                                d.center(),
-                                                                3.2,
-                                                                p.ok,
-                                                            );
-                                                        }
-                                                        ui.label(
-                                                            RichText::new(&srv.name)
-                                                                .color(p.text_primary)
-                                                                .strong()
-                                                                .size(13.5),
+                                                .horizontal(|ui| {
+                                                    let badge_bg = if is_connected {
+                                                        p.ok_soft
+                                                    } else {
+                                                        p.accent_soft
+                                                    };
+                                                    let badge_fg =
+                                                        if is_connected { p.ok } else { p.accent };
+                                                    let (avatar_rect, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(30.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        avatar_rect,
+                                                        Rounding::same(8.0),
+                                                        badge_bg,
+                                                    );
+                                                    ui.painter().text(
+                                                        avatar_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        server_initials(&srv.name),
+                                                        FontId::proportional(11.5),
+                                                        badge_fg,
+                                                    );
+
+                                                    ui.vertical(|ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&srv.name)
+                                                                    .color(p.text_primary)
+                                                                    .strong()
+                                                                    .size(13.5),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "{}@{}:{}",
+                                                                    srv.username,
+                                                                    srv.host,
+                                                                    srv.port
+                                                                ))
+                                                                .color(p.text_secondary)
+                                                                .size(11.5),
+                                                            )
+                                                            .truncate(),
                                                         );
                                                     });
-                                                    ui.add_space(2.0);
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{}@{}:{}",
-                                                            srv.username, srv.host, srv.port
-                                                        ))
-                                                        .color(p.text_secondary)
-                                                        .size(11.5),
-                                                    );
                                                 })
                                                 .response
                                                 .interact(egui::Sense::click());
@@ -1014,7 +1160,13 @@ impl eframe::App for LiteSshApp {
                                                         Some(UiAction::EditServer(idx));
                                                     ui.close_menu();
                                                 }
-                                                if ui.button(&self.text.btn_delete).clicked() {
+                                                if ui
+                                                    .button(
+                                                        RichText::new(&self.text.btn_delete)
+                                                            .color(p.err),
+                                                    )
+                                                    .clicked()
+                                                {
                                                     pending_action =
                                                         Some(UiAction::DeleteServer(idx));
                                                     ui.close_menu();
@@ -1039,16 +1191,16 @@ impl eframe::App for LiteSshApp {
                     ui.painter().vline(
                         rect.right() + 12.0,
                         rect.y_range(),
-                        Stroke::new(1.0, p.border),
+                        Stroke::new(1.0, p.border_subtle),
                     );
                 });
         }
 
         if self.show_files {
             egui::SidePanel::right("file_manager")
-                .default_width(340.0)
-                .min_width(260.0)
-                .max_width(520.0)
+                .default_width(348.0)
+                .min_width(265.0)
+                .max_width(540.0)
                 .resizable(true)
                 .frame(
                     Frame::none()
@@ -1060,7 +1212,7 @@ impl eframe::App for LiteSshApp {
                     ui.painter().vline(
                         rect.left() - 12.0,
                         rect.y_range(),
-                        Stroke::new(1.0, p.border),
+                        Stroke::new(1.0, p.border_subtle),
                     );
 
                     let Some(active_idx) = self.active_tab else {
@@ -1068,7 +1220,7 @@ impl eframe::App for LiteSshApp {
                             RichText::new(&self.text.fm_title)
                                 .color(p.text_primary)
                                 .strong()
-                                .size(14.5),
+                                .size(15.0),
                         );
                         ui.add_space(8.0);
                         ui.label(
@@ -1110,7 +1262,7 @@ impl eframe::App for LiteSshApp {
                             RichText::new(&self.text.fm_title)
                                 .color(p.text_primary)
                                 .strong()
-                                .size(14.5),
+                                .size(15.0),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -1168,7 +1320,7 @@ impl eframe::App for LiteSshApp {
                         });
                     });
 
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
                         if ui
@@ -1286,29 +1438,27 @@ impl eframe::App for LiteSshApp {
                                     } else {
                                         p.bg_card
                                     };
-                                    let row_border = if is_hovered { p.accent } else { p.border };
+                                    let row_border = if is_hovered {
+                                        p.accent
+                                    } else {
+                                        p.border_subtle
+                                    };
 
                                     Frame::none()
                                         .fill(row_bg)
                                         .stroke(Stroke::new(1.0, row_border))
-                                        .rounding(Rounding::same(8.0))
-                                        .inner_margin(Margin::symmetric(8.0, 5.0))
+                                        .rounding(Rounding::same(9.0))
+                                        .inner_margin(Margin::symmetric(9.0, 6.0))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             let row_resp = ui
                                                 .horizontal(|ui| {
-                                                    let badge = if entry.is_dir {
-                                                        "DIR"
-                                                    } else if entry.is_symlink {
-                                                        "LNK"
-                                                    } else {
-                                                        "FILE"
-                                                    };
-                                                    let badge_color = if entry.is_dir {
-                                                        p.accent
-                                                    } else {
-                                                        p.text_secondary
-                                                    };
+                                                    let (badge, badge_color) = entry_badge(
+                                                        &entry.name,
+                                                        entry.is_dir,
+                                                        entry.is_symlink,
+                                                        &p,
+                                                    );
 
                                                     ui.label(
                                                         RichText::new(badge)
@@ -1459,7 +1609,7 @@ impl eframe::App for LiteSshApp {
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("{visible_count} items  |  Drop files to upload"))
+                                RichText::new(format!("{visible_count} items  |  Drop to upload"))
                                     .color(p.text_secondary)
                                     .size(10.5),
                             );
@@ -1489,30 +1639,66 @@ impl eframe::App for LiteSshApp {
                 });
         }
 
+        let overlay_open = self.any_overlay_open();
+        let mut open_new_server_modal = false;
+
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
                     .fill(p.bg_terminal)
-                    .inner_margin(Margin::same(12.0)),
+                    .inner_margin(Margin::same(14.0)),
             )
             .show(ctx, |ui| {
                 let Some(active_idx) = self.active_tab else {
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(ui.available_height() * 0.34);
-                            ui.label(
-                                RichText::new(&self.text.empty_title)
-                                    .color(p.text_primary)
-                                    .strong()
-                                    .size(18.0),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(&self.text.empty_subtitle)
-                                    .color(p.text_secondary)
-                                    .size(13.0),
-                            );
-                        });
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.28).max(32.0));
+                        Frame::none()
+                            .fill(p.bg_sidebar)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .rounding(Rounding::same(16.0))
+                            .inner_margin(Margin::symmetric(32.0, 26.0))
+                            .show(ui, |ui| {
+                                ui.set_max_width(420.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(">_")
+                                            .color(p.accent)
+                                            .monospace()
+                                            .strong()
+                                            .size(28.0),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(&self.text.empty_title)
+                                            .color(p.text_primary)
+                                            .strong()
+                                            .size(19.0),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(&self.text.empty_subtitle)
+                                            .color(p.text_secondary)
+                                            .size(13.0),
+                                    );
+                                    ui.add_space(16.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("+  {}", self.text.add_server))
+                                                    .color(p.accent_text)
+                                                    .strong()
+                                                    .size(13.0),
+                                            )
+                                            .fill(p.accent)
+                                            .stroke(Stroke::NONE)
+                                            .rounding(Rounding::same(9.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_new_server_modal = true;
+                                    }
+                                });
+                            });
                     });
                     return;
                 };
@@ -1524,12 +1710,12 @@ impl eframe::App for LiteSshApp {
                 let status = session.status();
                 let mut banner_height = 0.0;
                 if let SessionStatus::Disconnected(reason) = &status {
-                    banner_height = 36.0;
+                    banner_height = 40.0;
                     Frame::none()
                         .fill(p.bg_card)
                         .stroke(Stroke::new(1.0, p.err))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(10.0, 6.0))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(12.0, 7.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -1552,7 +1738,7 @@ impl eframe::App for LiteSshApp {
                                                 )
                                                 .fill(p.accent)
                                                 .stroke(Stroke::NONE)
-                                                .rounding(Rounding::same(6.0)),
+                                                .rounding(Rounding::same(7.0)),
                                             )
                                             .clicked()
                                         {
@@ -1583,8 +1769,9 @@ impl eframe::App for LiteSshApp {
                     (((avail.y - banner_height).max(row_h) / row_h).floor() as u16).max(5);
                 session.resize(rows, cols);
 
-                if !self.any_overlay_open() && !ctx.wants_keyboard_input() {
-                    let input = collect_input_bytes(ctx);
+                if !overlay_open && !ctx.wants_keyboard_input() {
+                    let has_selection = session.selection.is_some();
+                    let input = collect_input_bytes(ctx, has_selection);
                     if input.copy_requested {
                         pending_action = Some(UiAction::CopySelection(active_idx));
                     }
@@ -1657,9 +1844,16 @@ impl eframe::App for LiteSshApp {
                     CellPos { row, col }
                 };
 
-                if !self.any_overlay_open() {
+                if !overlay_open {
                     if term_resp.secondary_clicked() {
                         pending_action = Some(UiAction::PasteClipboard(active_idx));
+                    } else if term_resp.double_clicked() {
+                        if let Some(pos) = term_resp.interact_pointer_pos() {
+                            let cell = pos_to_cell(pos);
+                            if let Ok(parser) = session.parser.lock() {
+                                session.selection = word_selection_at(parser.screen(), cell);
+                            }
+                        }
                     } else if term_resp.drag_started_by(PointerButton::Primary) {
                         if let Some(pos) = term_resp.interact_pointer_pos() {
                             let cell = pos_to_cell(pos);
@@ -1680,6 +1874,31 @@ impl eframe::App for LiteSshApp {
                     }
                 }
             });
+
+        if open_new_server_modal {
+            self.open_new_modal();
+        }
+
+        if is_dragging_files && self.active_tab.is_some() {
+            egui::Area::new(egui::Id::new("drop_overlay"))
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    Frame::none()
+                        .fill(p.bg_sidebar)
+                        .stroke(Stroke::new(2.0, p.accent))
+                        .rounding(Rounding::same(14.0))
+                        .inner_margin(Margin::symmetric(28.0, 20.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&self.text.drop_upload_hint)
+                                    .color(p.text_primary)
+                                    .strong()
+                                    .size(15.0),
+                            );
+                        });
+                });
+        }
 
         if let Some(mut dialog) = self.fm_dialog.take() {
             let mut keep_open = true;
@@ -1826,7 +2045,7 @@ impl eframe::App for LiteSshApp {
                 .open(&mut keep_open)
                 .collapsible(false)
                 .resizable(true)
-                .default_size([640.0, 460.0])
+                .default_size([660.0, 480.0])
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     let editor_h = (ui.available_height() - 40.0).max(160.0);
@@ -1892,10 +2111,10 @@ impl eframe::App for LiteSshApp {
                     Frame::none()
                         .fill(p.bg_sidebar)
                         .stroke(Stroke::new(1.0, p.border))
-                        .rounding(Rounding::same(12.0))
+                        .rounding(Rounding::same(14.0))
                         .inner_margin(Margin::same(14.0))
                         .show(ui, |ui| {
-                            ui.set_width(460.0);
+                            ui.set_width(470.0);
 
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -1976,8 +2195,8 @@ impl eframe::App for LiteSshApp {
                                         for snip in &matches {
                                             Frame::none()
                                                 .fill(p.bg_card)
-                                                .stroke(Stroke::new(1.0, p.border))
-                                                .rounding(Rounding::same(8.0))
+                                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                                .rounding(Rounding::same(9.0))
                                                 .inner_margin(Margin::symmetric(10.0, 6.0))
                                                 .show(ui, |ui| {
                                                     ui.horizontal(|ui| {
@@ -2048,12 +2267,12 @@ impl eframe::App for LiteSshApp {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.new_snippet_name)
                                         .hint_text(&self.text.snippet_name)
-                                        .desired_width(130.0),
+                                        .desired_width(135.0),
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.new_snippet_cmd)
                                         .hint_text(&self.text.snippet_cmd)
-                                        .desired_width(245.0),
+                                        .desired_width(250.0),
                                 );
                                 if ui
                                     .add(
@@ -2099,7 +2318,7 @@ impl eframe::App for LiteSshApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_min_width(340.0);
+                    ui.set_min_width(350.0);
                     ui.add_space(4.0);
                     egui::Grid::new("server_form_grid")
                         .num_columns(2)

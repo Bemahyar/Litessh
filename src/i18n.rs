@@ -62,6 +62,8 @@ pub struct TextConfig {
     pub fm_file_name: String,
     pub editor_save: String,
     pub editor_close: String,
+    pub toast_copied: String,
+    pub drop_upload_hint: String,
 }
 
 impl TextConfig {
