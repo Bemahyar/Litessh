@@ -270,7 +270,8 @@ pub fn collect_input_bytes(ctx: &egui::Context) -> TerminalInput {
                 }
             }
             Event::Paste(text) => {
-                out.extend_from_slice(text.as_bytes());
+                let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+                out.extend_from_slice(normalized.as_bytes());
             }
             Event::Key {
                 key,

@@ -5,7 +5,7 @@ use crate::terminal::{
     build_layout_job, collect_input_bytes, extract_selected_text, CellPos, Selection,
 };
 use crate::theme::{apply_theme, Palette};
-use egui::{Color32, FontId, Frame, Key, Margin, RichText, Rounding, Stroke, Vec2};
+use egui::{Color32, FontId, Frame, Key, Margin, PointerButton, RichText, Rounding, Stroke, Vec2};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
@@ -47,6 +47,7 @@ enum UiAction {
     RunCommand(String),
     DeleteSnippet(String),
     CopySelection(usize),
+    PasteClipboard(usize),
     ClearTerminal(usize),
 }
 
@@ -272,12 +273,31 @@ impl LiteSshApp {
                 self.config.save();
             }
             UiAction::CopySelection(idx) => {
-                if let Some(session) = self.sessions.get(idx) {
-                    if let Some(sel) = session.selection {
+                if let Some(session) = self.sessions.get_mut(idx) {
+                    if let Some(sel) = session.selection.take() {
                         if let Ok(p) = session.parser.lock() {
                             let selected = extract_selected_text(p.screen(), sel);
                             if !selected.is_empty() {
                                 ctx.copy_text(selected);
+                            }
+                        }
+                    }
+                }
+            }
+            UiAction::PasteClipboard(idx) => {
+                if let Some(session) = self.sessions.get_mut(idx) {
+                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                        if let Ok(text) = clipboard.get_text() {
+                            if !text.is_empty() {
+                                session.selection = None;
+                                if session.scrollback != 0 {
+                                    session.scrollback = 0;
+                                    if let Ok(mut parser) = session.parser.lock() {
+                                        parser.set_scrollback(0);
+                                    }
+                                }
+                                let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+                                session.send_input(normalized.into_bytes());
                             }
                         }
                     }
@@ -402,19 +422,30 @@ impl eframe::App for LiteSshApp {
                                                 } else {
                                                     p.text_secondary
                                                 };
-                                                if ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            RichText::new(&session.profile.name)
-                                                                .color(title_color)
-                                                                .size(12.5),
-                                                        )
-                                                        .sense(egui::Sense::click()),
+                                                let tab_resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&session.profile.name)
+                                                            .color(title_color)
+                                                            .size(12.5),
                                                     )
-                                                    .clicked()
-                                                {
+                                                    .sense(egui::Sense::click()),
+                                                );
+                                                if tab_resp.clicked() {
                                                     pending_action = Some(UiAction::SelectTab(idx));
                                                 }
+                                                tab_resp.context_menu(|ui| {
+                                                    if ui.button(&self.text.btn_clear).clicked() {
+                                                        pending_action =
+                                                            Some(UiAction::ClearTerminal(idx));
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button(&self.text.btn_reconnect).clicked()
+                                                    {
+                                                        pending_action =
+                                                            Some(UiAction::ReconnectTab(idx));
+                                                        ui.close_menu();
+                                                    }
+                                                });
 
                                                 if ui
                                                     .add(
@@ -524,7 +555,9 @@ impl eframe::App for LiteSshApp {
                     if let Some(active_idx) = self.active_tab {
                         if let Some(session) = self.sessions.get(active_idx) {
                             let (status_color, status_text) = match session.status() {
-                                SessionStatus::Connected => (p.ok, self.text.status_connected.clone()),
+                                SessionStatus::Connected => {
+                                    (p.ok, self.text.status_connected.clone())
+                                }
                                 SessionStatus::Connecting => {
                                     (p.warn, self.text.status_connecting.clone())
                                 }
@@ -549,6 +582,25 @@ impl eframe::App for LiteSshApp {
                                 .color(p.text_secondary)
                                 .size(11.5),
                             );
+
+                            if session.selection.is_some() {
+                                ui.separator();
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(&self.text.btn_copy)
+                                                .color(p.accent_text)
+                                                .size(11.0),
+                                        )
+                                        .fill(p.accent)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(5.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    pending_action = Some(UiAction::CopySelection(active_idx));
+                                }
+                            }
 
                             if session.scrollback > 0 {
                                 ui.separator();
@@ -873,7 +925,6 @@ impl eframe::App for LiteSshApp {
                 }
 
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let has_selection = session.selection.is_some();
                 let job = if let Ok(parser) = session.parser.lock() {
                     build_layout_job(
                         parser.screen(),
@@ -909,42 +960,28 @@ impl eframe::App for LiteSshApp {
                     CellPos { row, col }
                 };
 
-                if term_resp.drag_started() {
-                    if let Some(pos) = term_resp.interact_pointer_pos() {
-                        let cell = pos_to_cell(pos);
-                        session.selection = Some(Selection {
-                            start: cell,
-                            end: cell,
-                        });
-                    }
-                } else if term_resp.dragged() {
-                    if let Some(pos) = term_resp.interact_pointer_pos() {
-                        let cell = pos_to_cell(pos);
-                        if let Some(sel) = &mut session.selection {
-                            sel.end = cell;
+                if !self.show_modal && !self.show_palette {
+                    if term_resp.secondary_clicked() {
+                        pending_action = Some(UiAction::PasteClipboard(active_idx));
+                    } else if term_resp.drag_started_by(PointerButton::Primary) {
+                        if let Some(pos) = term_resp.interact_pointer_pos() {
+                            let cell = pos_to_cell(pos);
+                            session.selection = Some(Selection {
+                                start: cell,
+                                end: cell,
+                            });
                         }
+                    } else if term_resp.dragged_by(PointerButton::Primary) {
+                        if let Some(pos) = term_resp.interact_pointer_pos() {
+                            let cell = pos_to_cell(pos);
+                            if let Some(sel) = &mut session.selection {
+                                sel.end = cell;
+                            }
+                        }
+                    } else if term_resp.clicked() {
+                        session.selection = None;
                     }
-                } else if term_resp.clicked() {
-                    session.selection = None;
                 }
-
-                term_resp.context_menu(|ui| {
-                    if ui
-                        .add_enabled(has_selection, egui::Button::new(&self.text.btn_copy))
-                        .clicked()
-                    {
-                        pending_action = Some(UiAction::CopySelection(active_idx));
-                        ui.close_menu();
-                    }
-                    if ui.button(&self.text.btn_clear).clicked() {
-                        pending_action = Some(UiAction::ClearTerminal(active_idx));
-                        ui.close_menu();
-                    }
-                    if ui.button(&self.text.btn_reconnect).clicked() {
-                        pending_action = Some(UiAction::ReconnectTab(active_idx));
-                        ui.close_menu();
-                    }
-                });
             });
 
         if self.show_palette {

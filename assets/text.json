@@ -37,5 +37,5 @@
   "snippet_name": "Title",
   "snippet_cmd": "Command",
   "btn_add_snippet": "Add",
-  "hint_shortcuts": "Ctrl+K Commands  |  Ctrl+B Sidebar  |  Ctrl+Shift+C Copy"
+  "hint_shortcuts": "Right-click Paste  |  Ctrl+Shift+C Copy  |  Ctrl+K Commands  |  Ctrl+B Sidebar"
 }
