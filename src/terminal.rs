@@ -34,6 +34,14 @@ pub struct TerminalInput {
     pub copy_requested: bool,
 }
 
+pub fn scrollback_max(parser: &mut vt100::Parser) -> usize {
+    let cur = parser.screen().scrollback();
+    parser.set_scrollback(usize::MAX);
+    let max_sb = parser.screen().scrollback();
+    parser.set_scrollback(cur);
+    max_sb
+}
+
 pub fn word_selection_at(screen: &vt100::Screen, row: u16, col: u16) -> Option<Selection> {
     let (rows, cols) = screen.size();
     if row >= rows || col >= cols {
@@ -306,7 +314,11 @@ pub fn format_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
     }
 }
 
-pub fn collect_input_bytes(ctx: &egui::Context, has_selection: bool, bracketed_paste: bool) -> TerminalInput {
+pub fn collect_input_bytes(
+    ctx: &egui::Context,
+    has_selection: bool,
+    bracketed_paste: bool,
+) -> TerminalInput {
     let mut out = Vec::new();
     let mut copy_requested = false;
     let mut saw_copy_event = false;
@@ -358,8 +370,8 @@ pub fn collect_input_bytes(ctx: &egui::Context, has_selection: bool, bracketed_p
                     Key::End => out.extend_from_slice(b"\x1b[F"),
                     Key::Insert => out.extend_from_slice(b"\x1b[2~"),
                     Key::Delete => out.extend_from_slice(b"\x1b[3~"),
-                    Key::PageUp => out.extend_from_slice(b"\x1b[5~"),
-                    Key::PageDown => out.extend_from_slice(b"\x1b[6~"),
+                    Key::PageUp if !key_mod.shift => out.extend_from_slice(b"\x1b[5~"),
+                    Key::PageDown if !key_mod.shift => out.extend_from_slice(b"\x1b[6~"),
                     Key::F1 => out.extend_from_slice(b"\x1bOP"),
                     Key::F2 => out.extend_from_slice(b"\x1bOQ"),
                     Key::F3 => out.extend_from_slice(b"\x1bOR"),

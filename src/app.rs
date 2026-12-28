@@ -3,7 +3,7 @@ use crate::i18n::TextConfig;
 use crate::sftp::{format_size, parent_remote_path, FileManagerState, SftpCommand};
 use crate::ssh::{SessionStatus, TerminalSession};
 use crate::terminal::{
-    build_layout_job, collect_input_bytes, extract_selected_text, format_paste_bytes, word_selection_at, CellPos,
+    build_layout_job, scrollback_max, collect_input_bytes, extract_selected_text, format_paste_bytes, word_selection_at, CellPos,
     Selection,
 };
 use crate::theme::{apply_theme, load_system_fonts, Palette};
@@ -1910,84 +1910,51 @@ impl eframe::App for LiteSshApp {
                     );
                 }
 
-                let font_id = FontId::monospace(self.config.font_size);
-                let char_w = ui.fonts(|f| f.glyph_width(&font_id, 'M')).max(6.0);
-                let row_h = ui.fonts(|f| f.row_height(&font_id)).max(12.0);
-                let avail = ui.available_size();
-
-                let cols = ((avail.x / char_w).floor() as u16).max(20);
-                let rows =
-                    (((avail.y - banner_height).max(row_h) / row_h).floor() as u16).max(5);
-                session.resize(rows, cols);
-
-                if !overlay_open && !ctx.wants_keyboard_input() {
-                    let has_selection = session.selection.is_some();
-                    let bp = session.parser.lock().map(|p| p.screen().bracketed_paste()).unwrap_or(false);
-                    let input = collect_input_bytes(ctx, has_selection, bp);
-                    if input.copy_requested {
-                        pending_action = Some(UiAction::CopySelection(active_idx));
+                let drift = session.scroll_drift.swap(0, std::sync::atomic::Ordering::Relaxed);
+                if drift > 0 {
+                    let d = drift as i32;
+                    if let Some(sel) = &mut session.selection {
+                        sel.start.line -= d;
+                        sel.end.line -= d;
                     }
-                    if !input.bytes.is_empty() {
-                        session.selection = None;
-                        if session.scrollback != 0 {
-                            session.scrollback = 0;
-                            if let Ok(mut parser) = session.parser.lock() {
-                                parser.set_scrollback(0);
-                            }
-                        }
-                        session.send_input(input.bytes);
-                    }
-
-                    let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
-                    let pointer_in_term = ctx.input(|i| {
-                        i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()).map(|pos| ui.max_rect().contains(pos)).unwrap_or(false)
-                    });
-                    if pointer_in_term && scroll_y.abs() > 0.1 {
-                        let lines = (scroll_y / 20.0).round() as isize;
-                        if lines > 0 {
-                            session.scrollback = session.scrollback.saturating_add(lines as usize);
-                        } else {
-                            session.scrollback =
-                                session.scrollback.saturating_sub((-lines) as usize);
-                        }
-                        if let Ok(mut parser) = session.parser.lock() {
-                            parser.set_scrollback(session.scrollback);
-                            session.scrollback = parser.screen().scrollback();
-                        }
+                    if let Some(anc) = &mut session.anchor_cell {
+                        anc.line -= d;
                     }
                 }
 
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let job = if let Ok(parser) = session.parser.lock() {
-                    build_layout_job(
-                        parser.screen(),
-                        font_id,
-                        p.term_fg,
-                        p.bg_terminal,
-                        p.cursor_bg,
-                        p.cursor_fg,
-                        session.selection,
-                        p.selection_bg,
-                        theme_mode.is_dark(),
-                    )
+                let max_sb = if let Ok(mut parser) = session.parser.lock() {
+                    session.scrollback = parser.screen().scrollback();
+                    scrollback_max(&mut parser)
                 } else {
-                    egui::text::LayoutJob::default()
+                    0
                 };
 
-                let term_resp = ui.add(
-                    egui::Label::new(job)
-                        .selectable(false)
-                        .sense(Sense::click_and_drag()),
+                let font_id = FontId::monospace(self.config.font_size);
+                let char_w = ui.fonts(|f| f.glyph_width(&font_id, 'M')).max(6.0);
+                let row_h = ui.fonts(|f| f.row_height(&font_id)).max(12.0);
+                let avail_rect = ui.available_rect_before_wrap();
+                let sb_track_w = 12.0;
+                let term_area_w = (avail_rect.width() - sb_track_w - 4.0).max(80.0);
+                let term_area_h = avail_rect.height().max(row_h);
+
+                let cols = ((term_area_w / char_w).floor() as u16).max(20);
+                let rows = ((term_area_h / row_h).floor() as u16).max(5);
+                session.resize(rows, cols);
+
+                let term_viewport = egui::Rect::from_min_size(
+                    avail_rect.min,
+                    Vec2::new(term_area_w, (rows as f32) * row_h),
+                );
+                let sb_rect = egui::Rect::from_min_max(
+                    egui::pos2(avail_rect.right() - sb_track_w, term_viewport.top()),
+                    egui::pos2(avail_rect.right(), term_viewport.bottom()),
                 );
 
-                let origin = term_resp.rect.min;
-                let actual_char_w = (term_resp.rect.width() / cols as f32).max(1.0);
-                let actual_row_h = (term_resp.rect.height() / rows as f32).max(1.0);
                 let to_row_col = |pos: egui::Pos2| -> (u16, u16) {
-                    let col = ((pos.x - origin.x) / actual_char_w)
+                    let col = ((pos.x - term_viewport.left()) / char_w)
                         .floor()
                         .clamp(0.0, cols.saturating_sub(1) as f32) as u16;
-                    let row = ((pos.y - origin.y) / actual_row_h)
+                    let row = ((pos.y - term_viewport.top()) / row_h)
                         .floor()
                         .clamp(0.0, rows.saturating_sub(1) as f32) as u16;
                     (row, col)
@@ -2000,8 +1967,140 @@ impl eframe::App for LiteSshApp {
                     }
                 };
 
+                let (scroll_y, shift_held, primary_down, latest_pos, dt, pg_up, pg_dn) = ctx.input(|i| {
+                    (
+                        i.raw_scroll_delta.y,
+                        i.modifiers.shift,
+                        i.pointer.primary_down(),
+                        i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()),
+                        i.stable_dt.clamp(0.001, 0.05),
+                        i.modifiers.shift && i.key_pressed(egui::Key::PageUp),
+                        i.modifiers.shift && i.key_pressed(egui::Key::PageDown),
+                    )
+                });
+
+                if !overlay_open && !ctx.wants_keyboard_input() {
+                    if pg_up || pg_dn {
+                        let page = (rows as usize).saturating_sub(2).max(1);
+                        let next_sb = if pg_up {
+                            session.scrollback.saturating_add(page)
+                        } else {
+                            session.scrollback.saturating_sub(page)
+                        };
+                        if let Ok(mut parser) = session.parser.lock() {
+                            parser.set_scrollback(next_sb);
+                            session.scrollback = parser.screen().scrollback();
+                        }
+                    }
+
+                    let bp = session
+                        .parser
+                        .lock()
+                        .map(|p| p.screen().bracketed_paste())
+                        .unwrap_or(false);
+                    let input = collect_input_bytes(ctx, session.selection.is_some(), bp);
+                    if input.copy_requested {
+                        pending_action = Some(UiAction::CopySelection(active_idx));
+                    }
+                    if !input.bytes.is_empty() {
+                        session.selection = None;
+                        session.wheel_accum = 0.0;
+                        session.auto_scroll_accum = 0.0;
+                        if session.scrollback != 0 {
+                            session.scrollback = 0;
+                            if let Ok(mut parser) = session.parser.lock() {
+                                parser.set_scrollback(0);
+                            }
+                        }
+                        session.send_input(input.bytes);
+                    }
+
+                    let in_term = latest_pos
+                        .map(|pos| avail_rect.contains(pos))
+                        .unwrap_or(false);
+                    if in_term && scroll_y.abs() > 0.01 {
+                        let lines_per_px = if shift_held { 0.35 } else { 0.16 };
+                        session.wheel_accum += scroll_y * lines_per_px;
+                        let whole = session.wheel_accum.trunc() as isize;
+                        if whole != 0 {
+                            session.wheel_accum -= whole as f32;
+                            let next_sb = if whole > 0 {
+                                session.scrollback.saturating_add(whole as usize)
+                            } else {
+                                session.scrollback.saturating_sub((-whole) as usize)
+                            };
+                            if let Ok(mut parser) = session.parser.lock() {
+                                parser.set_scrollback(next_sb);
+                                session.scrollback = parser.screen().scrollback();
+                            }
+                            if primary_down {
+                                if let Some(pos) = latest_pos {
+                                    let cell = to_cell(pos, session.scrollback);
+                                    if let Some(sel) = &mut session.selection {
+                                        sel.end = cell;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if max_sb > 0 && !overlay_open {
+                    let sb_resp = ui.interact(
+                        sb_rect,
+                        ui.id().with(("term_sb", active_idx)),
+                        Sense::click_and_drag(),
+                    );
+                    let total_lines = (max_sb + rows as usize) as f32;
+                    let thumb_h = ((rows as f32 / total_lines) * sb_rect.height())
+                        .clamp(28.0, sb_rect.height());
+                    let track_span = (sb_rect.height() - thumb_h).max(1.0);
+
+                    if sb_resp.dragged_by(PointerButton::Primary) || sb_resp.clicked() {
+                        if let Some(pos) = sb_resp.interact_pointer_pos() {
+                            let rel = ((pos.y - sb_rect.top() - thumb_h * 0.5) / track_span)
+                                .clamp(0.0, 1.0);
+                            let target_sb = ((1.0 - rel) * max_sb as f32).round() as usize;
+                            if let Ok(mut parser) = session.parser.lock() {
+                                parser.set_scrollback(target_sb);
+                                session.scrollback = parser.screen().scrollback();
+                            }
+                        }
+                    }
+
+                    let ratio_from_top = 1.0 - (session.scrollback as f32 / max_sb as f32);
+                    let thumb_top = sb_rect.top() + ratio_from_top * track_span;
+                    let thumb_rect = egui::Rect::from_min_size(
+                        egui::pos2(sb_rect.left() + 3.0, thumb_top),
+                        Vec2::new(sb_rect.width() - 6.0, thumb_h),
+                    );
+                    let thumb_col = if sb_resp.dragged() {
+                        p.accent
+                    } else if sb_resp.hovered() {
+                        p.text_secondary
+                    } else {
+                        p.border_hover
+                    };
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(sb_rect.left() + 4.0, sb_rect.top()),
+                            egui::pos2(sb_rect.right() - 4.0, sb_rect.bottom()),
+                        ),
+                        Rounding::same(3.0),
+                        p.bg_chrome,
+                    );
+                    ui.painter().rect_filled(thumb_rect, Rounding::same(3.5), thumb_col);
+                }
+
+                let term_resp = ui
+                    .interact(
+                        term_viewport,
+                        ui.id().with(("term_view", active_idx)),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::Text);
+
                 if !overlay_open {
-                    let shift_held = ctx.input(|i| i.modifiers.shift);
                     if term_resp.secondary_clicked() {
                         pending_action = Some(UiAction::PasteClipboard(active_idx));
                     } else if term_resp.double_clicked() {
@@ -2028,47 +2127,41 @@ impl eframe::App for LiteSshApp {
                                 session.anchor_cell = Some(cell);
                                 session.selection = Some(Selection { start: cell, end: cell });
                             }
-                            session.last_auto_scroll = None;
+                            session.auto_scroll_accum = 0.0;
                         }
                     } else if term_resp.dragged_by(PointerButton::Primary) {
-                        if let Some(pos) = ctx
-                            .input(|i| i.pointer.latest_pos())
-                            .or_else(|| term_resp.interact_pointer_pos())
-                        {
-                            let top_edge = term_resp.rect.top();
-                            let bot_edge = term_resp.rect.bottom();
-                            let mut scroll_dir: isize = 0;
-                            let mut scroll_step: usize = 1;
+                        if let Some(pos) = latest_pos.or_else(|| term_resp.interact_pointer_pos()) {
+                            let edge_zone = (row_h * 1.5).clamp(18.0, 32.0);
+                            let top_trigger = term_viewport.top() + edge_zone;
+                            let bot_trigger = term_viewport.bottom() - edge_zone;
+                            let mut speed_lps: f32 = 0.0;
 
-                            if pos.y < top_edge {
-                                scroll_dir = 1;
-                                scroll_step = (((top_edge - pos.y) / actual_row_h).ceil() as usize).clamp(1, 5);
-                            } else if pos.y > bot_edge {
-                                scroll_dir = -1;
-                                scroll_step = (((pos.y - bot_edge) / actual_row_h).ceil() as usize).clamp(1, 5);
+                            if pos.y < top_trigger {
+                                let depth = (top_trigger - pos.y) / edge_zone;
+                                speed_lps = (6.0 + depth * 18.0).clamp(6.0, 48.0);
+                            } else if pos.y > bot_trigger {
+                                let depth = (pos.y - bot_trigger) / edge_zone;
+                                speed_lps = -(6.0 + depth * 18.0).clamp(6.0, 48.0);
                             }
 
-                            if scroll_dir != 0 {
-                                let ready = session
-                                    .last_auto_scroll
-                                    .map(|t| t.elapsed() >= std::time::Duration::from_millis(35))
-                                    .unwrap_or(true);
-                                if ready {
-                                    if scroll_dir > 0 {
-                                        session.scrollback = session.scrollback.saturating_add(scroll_step);
+                            if speed_lps != 0.0 {
+                                session.auto_scroll_accum += speed_lps * dt;
+                                let step = session.auto_scroll_accum.trunc() as isize;
+                                if step != 0 {
+                                    session.auto_scroll_accum -= step as f32;
+                                    let next_sb = if step > 0 {
+                                        session.scrollback.saturating_add(step as usize)
                                     } else {
-                                        session.scrollback = session.scrollback.saturating_sub(scroll_step);
-                                    }
+                                        session.scrollback.saturating_sub((-step) as usize)
+                                    };
                                     if let Ok(mut parser) = session.parser.lock() {
-                                        parser.set_scrollback(session.scrollback);
+                                        parser.set_scrollback(next_sb);
                                         session.scrollback = parser.screen().scrollback();
                                     }
-                                    session.last_auto_scroll = Some(std::time::Instant::now());
-                                    ctx.request_repaint();
                                 }
-                                ctx.request_repaint_after(std::time::Duration::from_millis(35));
+                                ctx.request_repaint();
                             } else {
-                                session.last_auto_scroll = None;
+                                session.auto_scroll_accum = 0.0;
                             }
 
                             let cell = to_cell(pos, session.scrollback);
@@ -2096,9 +2189,27 @@ impl eframe::App for LiteSshApp {
                         } else {
                             session.selection = None;
                         }
-                        session.last_auto_scroll = None;
+                        session.auto_scroll_accum = 0.0;
                     }
                 }
+
+                let job = if let Ok(parser) = session.parser.lock() {
+                    build_layout_job(
+                        parser.screen(),
+                        font_id,
+                        p.term_fg,
+                        p.bg_terminal,
+                        p.cursor_bg,
+                        p.cursor_fg,
+                        session.selection,
+                        p.selection_bg,
+                        theme_mode.is_dark(),
+                    )
+                } else {
+                    egui::text::LayoutJob::default()
+                };
+                let galley = ui.fonts(|f| f.layout_job(job));
+                ui.painter_at(term_viewport).galley(term_viewport.min, galley, p.term_fg);
             });
 
         if open_new_server_modal {
