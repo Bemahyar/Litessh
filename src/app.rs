@@ -464,6 +464,7 @@ impl eframe::App for LiteSshApp {
 
             let mut keep_open = self.show_modal;
             let mut should_save = false;
+            let mut should_cancel = false;
 
             egui::Window::new(modal_title)
                 .open(&mut keep_open)
@@ -534,12 +535,12 @@ impl eframe::App for LiteSshApp {
                             should_save = true;
                         }
                         if ui.button(&self.text.btn_cancel).clicked() {
-                            keep_open = false;
+                            should_cancel = true;
                         }
                     });
                 });
 
-            self.show_modal = keep_open;
+            self.show_modal = keep_open && !should_cancel;
             if should_save {
                 self.save_form();
             }
