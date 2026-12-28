@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, AuthMethod, ServerProfile, Snippet};
+use crate::config::{AppConfig, AuthMethod, ServerProfile, Snippet, ThemeMode};
 use crate::i18n::TextConfig;
 use crate::sftp::{format_size, parent_remote_path, FileManagerState, SftpCommand};
 use crate::ssh::{SessionStatus, TerminalSession};
@@ -9,6 +9,7 @@ use crate::terminal::{
 use crate::theme::{apply_theme, load_system_fonts, Palette};
 use egui::{Color32, FontId, Frame, Key, Margin, PointerButton, RichText, Rounding, Stroke, Vec2};
 use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use uuid::Uuid;
@@ -117,6 +118,8 @@ pub struct LiteSshApp {
     fm_dialog: Option<FmDialog>,
     editor: Option<EditorState>,
     toast: Option<(String, Instant)>,
+    key_picker_tx: std_mpsc::Sender<String>,
+    key_picker_rx: std_mpsc::Receiver<String>,
     form: ServerForm,
 }
 
@@ -124,7 +127,8 @@ impl LiteSshApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Handle, text: TextConfig) -> Self {
         let config = AppConfig::load();
         load_system_fonts(&cc.egui_ctx);
-        apply_theme(&cc.egui_ctx, config.dark_mode);
+        apply_theme(&cc.egui_ctx, config.theme_mode());
+        let (key_picker_tx, key_picker_rx) = std_mpsc::channel();
 
         Self {
             rt,
@@ -151,6 +155,8 @@ impl LiteSshApp {
             fm_dialog: None,
             editor: None,
             toast: None,
+            key_picker_tx,
+            key_picker_rx,
             form: ServerForm::default(),
         }
     }
@@ -274,6 +280,15 @@ impl LiteSshApp {
         }
 
         self.config.save();
+        self.show_modal = false;
+    }
+
+    fn delete_server_by_id(&mut self, id: &str) {
+        if let Some(pos) = self.config.servers.iter().position(|s| s.id == id) {
+            self.config.servers.remove(pos);
+            AppConfig::delete_secret(id);
+            self.config.save();
+        }
         self.show_modal = false;
     }
 
@@ -495,33 +510,48 @@ fn server_initials(name: &str) -> String {
     }
 }
 
-fn entry_badge(name: &str, is_dir: bool, is_symlink: bool, p: &Palette) -> (&'static str, Color32) {
+fn draw_entry_icon(ui: &mut egui::Ui, is_dir: bool, is_symlink: bool, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+    let painter = ui.painter();
     if is_dir {
-        return ("DIR", p.accent);
-    }
-    if is_symlink {
-        return ("LNK", p.purple);
-    }
-    let lower = name.to_lowercase();
-    if lower.ends_with(".sh") || lower.ends_with(".bash") || lower.ends_with(".py") {
-        ("SRC", p.ok)
-    } else if lower.ends_with(".json")
-        || lower.ends_with(".toml")
-        || lower.ends_with(".yml")
-        || lower.ends_with(".yaml")
-        || lower.ends_with(".conf")
-        || lower == ".env"
-        || lower.ends_with(".env")
-    {
-        ("CFG", p.warn)
+        let base = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 1.0, rect.top() + 4.0),
+            egui::pos2(rect.right() - 1.0, rect.bottom() - 2.0),
+        );
+        let tab = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 1.0, rect.top() + 2.0),
+            egui::pos2(rect.left() + 7.5, rect.top() + 5.0),
+        );
+        painter.rect_filled(tab, Rounding::same(2.0), p.accent);
+        painter.rect_filled(base, Rounding::same(2.5), p.accent);
     } else {
-        ("DOC", p.text_secondary)
+        let doc = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 3.0, rect.top() + 1.5),
+            egui::pos2(rect.right() - 3.0, rect.bottom() - 1.5),
+        );
+        let stroke_col = if is_symlink { p.warn } else { p.text_secondary };
+        painter.rect_stroke(doc, Rounding::same(2.0), Stroke::new(1.2, stroke_col));
+        painter.hline(
+            (doc.left() + 2.5)..=(doc.right() - 2.5),
+            doc.top() + 4.5,
+            Stroke::new(1.0, stroke_col),
+        );
+        painter.hline(
+            (doc.left() + 2.5)..=(doc.right() - 4.0),
+            doc.top() + 8.0,
+            Stroke::new(1.0, stroke_col),
+        );
     }
 }
 
 impl eframe::App for LiteSshApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let p = Palette::for_mode(self.config.dark_mode);
+        if let Ok(picked) = self.key_picker_rx.try_recv() {
+            self.form.key_path = picked;
+        }
+
+        let theme_mode = self.config.theme_mode();
+        let p = Palette::for_mode(theme_mode);
         let mut pending_action: Option<UiAction> = None;
 
         if let Some((_, at)) = &self.toast {
@@ -624,11 +654,13 @@ impl eframe::App for LiteSshApp {
             self.show_palette = false;
         }
 
+        let mut theme_clicked = false;
+
         egui::TopBottomPanel::top("top_bar")
             .frame(
                 Frame::none()
                     .fill(p.bg_app)
-                    .inner_margin(Margin::symmetric(12.0, 8.0)),
+                    .inner_margin(Margin::symmetric(14.0, 9.0)),
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
@@ -654,7 +686,7 @@ impl eframe::App for LiteSshApp {
                                 if self.show_sidebar {
                                     p.accent
                                 } else {
-                                    p.border
+                                    p.border_subtle
                                 },
                             ))
                             .rounding(Rounding::same(8.0)),
@@ -689,11 +721,11 @@ impl eframe::App for LiteSshApp {
                                         Stroke::NONE
                                     };
 
-                                    let tab_frame = Frame::none()
+                                    Frame::none()
                                         .fill(tab_bg)
                                         .stroke(tab_stroke)
-                                        .rounding(Rounding::same(9.0))
-                                        .inner_margin(Margin::symmetric(11.0, 5.0))
+                                        .rounding(Rounding::same(8.0))
+                                        .inner_margin(Margin::symmetric(10.0, 5.0))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 let (dot_rect, _) = ui.allocate_exact_size(
@@ -751,61 +783,27 @@ impl eframe::App for LiteSshApp {
                                                 }
                                             });
                                         });
-
-                                    if is_active {
-                                        let r = tab_frame.response.rect;
-                                        ui.painter().hline(
-                                            (r.left() + 10.0)..=(r.right() - 10.0),
-                                            r.bottom() - 1.0,
-                                            Stroke::new(2.0, p.accent),
-                                        );
-                                    }
                                 }
                             });
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let theme_label = if self.config.dark_mode {
-                            &self.text.btn_theme_light
-                        } else {
-                            &self.text.btn_theme_dark
+                        let theme_label = match theme_mode {
+                            ThemeMode::Black => &self.text.theme_black,
+                            ThemeMode::Dark => &self.text.theme_dark,
+                            ThemeMode::Light => &self.text.theme_light,
                         };
                         if ui
                             .add(
                                 egui::Button::new(RichText::new(theme_label).size(12.0))
                                     .fill(p.bg_card)
-                                    .stroke(Stroke::new(1.0, p.border))
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
                                     .rounding(Rounding::same(8.0)),
                             )
+                            .on_hover_text("Black / Dark / Light")
                             .clicked()
                         {
-                            self.config.dark_mode = !self.config.dark_mode;
-                            apply_theme(ctx, self.config.dark_mode);
-                            self.config.save();
-                        }
-
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("A+").size(11.5))
-                                    .fill(p.bg_card)
-                                    .stroke(Stroke::new(1.0, p.border))
-                                    .rounding(Rounding::same(8.0)),
-                            )
-                            .clicked()
-                        {
-                            self.adjust_font(1.0);
-                        }
-
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("A-").size(11.5))
-                                    .fill(p.bg_card)
-                                    .stroke(Stroke::new(1.0, p.border))
-                                    .rounding(Rounding::same(8.0)),
-                            )
-                            .clicked()
-                        {
-                            self.adjust_font(-1.0);
+                            theme_clicked = true;
                         }
 
                         if ui
@@ -826,7 +824,11 @@ impl eframe::App for LiteSshApp {
                                 })
                                 .stroke(Stroke::new(
                                     1.0,
-                                    if self.show_files { p.accent } else { p.border },
+                                    if self.show_files {
+                                        p.accent
+                                    } else {
+                                        p.border_subtle
+                                    },
                                 ))
                                 .rounding(Rounding::same(8.0)),
                             )
@@ -856,7 +858,7 @@ impl eframe::App for LiteSshApp {
                                     if self.show_palette {
                                         p.accent
                                     } else {
-                                        p.border
+                                        p.border_subtle
                                     },
                                 ))
                                 .rounding(Rounding::same(8.0)),
@@ -870,22 +872,29 @@ impl eframe::App for LiteSshApp {
 
                 ui.painter().hline(
                     rect.x_range(),
-                    rect.bottom() + 8.0,
+                    rect.bottom() + 9.0,
                     Stroke::new(1.0, p.border_subtle),
                 );
             });
+
+        if theme_clicked {
+            let next = self.config.cycle_theme();
+            apply_theme(ctx, next);
+        }
+
+        let mut font_delta = 0.0f32;
 
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 Frame::none()
                     .fill(p.bg_status)
-                    .inner_margin(Margin::symmetric(12.0, 5.0)),
+                    .inner_margin(Margin::symmetric(14.0, 6.0)),
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 ui.painter().hline(
                     rect.x_range(),
-                    rect.top() - 5.0,
+                    rect.top() - 6.0,
                     Stroke::new(1.0, p.border_subtle),
                 );
 
@@ -911,46 +920,71 @@ impl eframe::App for LiteSshApp {
 
                             ui.label(
                                 RichText::new(format!(
-                                    "{}  |  {}@{}:{}",
-                                    status_text,
-                                    session.profile.username,
-                                    session.profile.host,
-                                    session.profile.port
+                                    "{}  ·  {}@{}",
+                                    status_text, session.profile.username, session.profile.host
                                 ))
                                 .color(p.text_secondary)
                                 .size(11.5),
                             );
 
-                            if session.selection.is_some() {
-                                ui.separator();
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(&self.text.btn_copy)
-                                                .color(p.accent_text)
-                                                .size(11.0),
-                                        )
-                                        .fill(p.accent)
-                                        .stroke(Stroke::NONE)
-                                        .rounding(Rounding::same(6.0)),
+                            ui.add_space(6.0);
+
+                            let has_sel = session.selection.is_some();
+                            if ui
+                                .add_enabled(
+                                    has_sel,
+                                    egui::Button::new(
+                                        RichText::new(&self.text.btn_copy)
+                                            .color(if has_sel {
+                                                p.accent_text
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .size(11.0),
                                     )
-                                    .clicked()
-                                {
-                                    pending_action = Some(UiAction::CopySelection(active_idx));
-                                }
+                                    .fill(if has_sel { p.accent } else { p.bg_card })
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .rounding(Rounding::same(6.0)),
+                                )
+                                .clicked()
+                            {
+                                pending_action = Some(UiAction::CopySelection(active_idx));
                             }
 
-                            if session.scrollback > 0 {
-                                ui.separator();
-                                ui.label(
-                                    RichText::new(format!("Scroll +{}", session.scrollback))
-                                        .color(p.accent)
-                                        .size(11.5),
-                                );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&self.text.btn_paste)
+                                            .color(p.text_primary)
+                                            .size(11.0),
+                                    )
+                                    .fill(p.bg_card)
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .rounding(Rounding::same(6.0)),
+                                )
+                                .clicked()
+                            {
+                                pending_action = Some(UiAction::PasteClipboard(active_idx));
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&self.text.btn_clear)
+                                            .color(p.text_secondary)
+                                            .size(11.0),
+                                    )
+                                    .fill(p.bg_card)
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .rounding(Rounding::same(6.0)),
+                                )
+                                .clicked()
+                            {
+                                pending_action = Some(UiAction::ClearTerminal(active_idx));
                             }
 
                             if let Some((toast_msg, _)) = &self.toast {
-                                ui.separator();
+                                ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(toast_msg)
                                         .color(p.ok)
@@ -962,16 +996,41 @@ impl eframe::App for LiteSshApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("+")
+                                                    .color(p.text_primary)
+                                                    .size(11.5),
+                                            )
+                                            .fill(p.bg_card)
+                                            .stroke(Stroke::new(1.0, p.border_subtle))
+                                            .rounding(Rounding::same(6.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        font_delta = 1.0;
+                                    }
                                     ui.label(
-                                        RichText::new(format!(
-                                            "{}x{}  |  {}pt",
-                                            session.last_size.1,
-                                            session.last_size.0,
-                                            self.config.font_size as u16
-                                        ))
-                                        .color(p.text_secondary)
-                                        .size(11.5),
+                                        RichText::new(format!("{}px", self.config.font_size as u16))
+                                            .color(p.text_secondary)
+                                            .size(11.0),
                                     );
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("-")
+                                                    .color(p.text_primary)
+                                                    .size(11.5),
+                                            )
+                                            .fill(p.bg_card)
+                                            .stroke(Stroke::new(1.0, p.border_subtle))
+                                            .rounding(Rounding::same(6.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        font_delta = -1.0;
+                                    }
                                 },
                             );
                         }
@@ -989,63 +1048,58 @@ impl eframe::App for LiteSshApp {
                 });
             });
 
+        if font_delta.abs() > 0.0 {
+            self.adjust_font(font_delta);
+        }
+
         if self.show_sidebar {
             egui::SidePanel::left("sidebar")
-                .default_width(252.0)
-                .min_width(205.0)
+                .default_width(256.0)
+                .min_width(210.0)
                 .max_width(350.0)
                 .resizable(true)
                 .frame(
                     Frame::none()
                         .fill(p.bg_sidebar)
-                        .inner_margin(Margin::same(12.0)),
+                        .inner_margin(Margin::same(14.0)),
                 )
                 .show(ctx, |ui| {
                     let rect = ui.max_rect();
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&self.text.servers)
-                                .color(p.text_primary)
-                                .strong()
-                                .size(15.0),
-                        );
-                        ui.label(
-                            RichText::new(format!("{}", self.config.servers.len()))
-                                .color(p.text_secondary)
-                                .size(12.0),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("+")
-                                            .color(p.accent_text)
-                                            .strong()
-                                            .size(14.0),
-                                    )
-                                    .fill(p.accent)
-                                    .stroke(Stroke::NONE)
-                                    .rounding(Rounding::same(8.0)),
-                                )
-                                .clicked()
-                            {
-                                self.open_new_modal();
-                            }
-                        });
-                    });
+
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 34.0],
+                            egui::Button::new(
+                                RichText::new(format!("+  {}", self.text.add_server))
+                                    .color(p.accent_text)
+                                    .strong()
+                                    .size(13.0),
+                            )
+                            .fill(p.accent)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(9.0)),
+                        )
+                        .clicked()
+                    {
+                        self.open_new_modal();
+                    }
 
                     ui.add_space(10.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.server_search)
-                            .hint_text(&self.text.search_servers)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(10.0);
+
+                    if self.config.servers.len() > 3 || !self.server_search.is_empty() {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.server_search)
+                                .hint_text(&self.text.search_servers)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(10.0);
+                    }
 
                     let query = self.server_search.trim().to_lowercase();
                     let mut next_hover: Option<usize> = None;
 
                     if self.config.servers.is_empty() {
+                        ui.add_space(12.0);
                         ui.label(
                             RichText::new(&self.text.no_servers)
                                 .color(p.text_secondary)
@@ -1089,88 +1143,136 @@ impl eframe::App for LiteSshApp {
                                     Frame::none()
                                         .fill(card_bg)
                                         .stroke(Stroke::new(1.0, card_border))
-                                        .rounding(Rounding::same(11.0))
-                                        .inner_margin(Margin::symmetric(10.0, 9.0))
+                                        .rounding(Rounding::same(10.0))
+                                        .inner_margin(Margin::symmetric(10.0, 8.0))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            let resp = ui
-                                                .horizontal(|ui| {
-                                                    let badge_bg = if is_connected {
-                                                        p.ok_soft
-                                                    } else {
-                                                        p.accent_soft
-                                                    };
-                                                    let badge_fg =
-                                                        if is_connected { p.ok } else { p.accent };
-                                                    let (avatar_rect, _) = ui.allocate_exact_size(
-                                                        Vec2::splat(30.0),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    ui.painter().rect_filled(
-                                                        avatar_rect,
-                                                        Rounding::same(8.0),
-                                                        badge_bg,
-                                                    );
-                                                    ui.painter().text(
-                                                        avatar_rect.center(),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        server_initials(&srv.name),
-                                                        FontId::proportional(11.5),
-                                                        badge_fg,
-                                                    );
+                                            ui.horizontal(|ui| {
+                                                let main_w = (ui.available_width() - 34.0).max(80.0);
+                                                let resp = ui
+                                                    .allocate_ui_with_layout(
+                                                        Vec2::new(main_w, 34.0),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let badge_bg = if is_connected {
+                                                                p.ok_soft
+                                                            } else {
+                                                                p.accent_soft
+                                                            };
+                                                            let badge_fg = if is_connected {
+                                                                p.ok
+                                                            } else {
+                                                                p.accent
+                                                            };
+                                                            let (avatar_rect, _) = ui
+                                                                .allocate_exact_size(
+                                                                    Vec2::splat(30.0),
+                                                                    egui::Sense::hover(),
+                                                                );
+                                                            ui.painter().rect_filled(
+                                                                avatar_rect,
+                                                                Rounding::same(8.0),
+                                                                badge_bg,
+                                                            );
+                                                            ui.painter().text(
+                                                                avatar_rect.center(),
+                                                                egui::Align2::CENTER_CENTER,
+                                                                server_initials(&srv.name),
+                                                                FontId::proportional(11.5),
+                                                                badge_fg,
+                                                            );
 
-                                                    ui.vertical(|ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(&srv.name)
-                                                                    .color(p.text_primary)
-                                                                    .strong()
-                                                                    .size(13.5),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format!(
-                                                                    "{}@{}:{}",
-                                                                    srv.username,
-                                                                    srv.host,
-                                                                    srv.port
-                                                                ))
-                                                                .color(p.text_secondary)
-                                                                .size(11.5),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    });
-                                                })
-                                                .response
-                                                .interact(egui::Sense::click());
-
-                                            if resp.hovered() {
-                                                next_hover = Some(idx);
-                                            }
-                                            if resp.clicked() {
-                                                pending_action = Some(UiAction::Connect(idx));
-                                            }
-
-                                            resp.context_menu(|ui| {
-                                                if ui.button(&self.text.edit_server).clicked() {
-                                                    pending_action =
-                                                        Some(UiAction::EditServer(idx));
-                                                    ui.close_menu();
-                                                }
-                                                if ui
-                                                    .button(
-                                                        RichText::new(&self.text.btn_delete)
-                                                            .color(p.err),
+                                                            ui.vertical(|ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(&srv.name)
+                                                                            .color(p.text_primary)
+                                                                            .strong()
+                                                                            .size(13.0),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(format!(
+                                                                            "{}@{}",
+                                                                            srv.username, srv.host
+                                                                        ))
+                                                                        .color(p.text_secondary)
+                                                                        .size(11.0),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            });
+                                                        },
                                                     )
-                                                    .clicked()
-                                                {
-                                                    pending_action =
-                                                        Some(UiAction::DeleteServer(idx));
-                                                    ui.close_menu();
+                                                    .response
+                                                    .interact(egui::Sense::click());
+
+                                                if resp.hovered() {
+                                                    next_hover = Some(idx);
                                                 }
+                                                if resp.clicked() {
+                                                    pending_action = Some(UiAction::Connect(idx));
+                                                }
+                                                resp.context_menu(|ui| {
+                                                    if ui.button(&self.text.edit_server).clicked() {
+                                                        pending_action =
+                                                            Some(UiAction::EditServer(idx));
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui
+                                                        .button(
+                                                            RichText::new(&self.text.btn_delete)
+                                                                .color(p.err),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        pending_action =
+                                                            Some(UiAction::DeleteServer(idx));
+                                                        ui.close_menu();
+                                                    }
+                                                });
+
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.menu_button(
+                                                            RichText::new("...")
+                                                                .color(p.text_secondary)
+                                                                .size(12.5),
+                                                            |ui| {
+                                                                if ui
+                                                                    .button(&self.text.edit_server)
+                                                                    .clicked()
+                                                                {
+                                                                    pending_action = Some(
+                                                                        UiAction::EditServer(idx),
+                                                                    );
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui
+                                                                    .button(
+                                                                        RichText::new(
+                                                                            &self.text.btn_delete,
+                                                                        )
+                                                                        .color(p.err),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    pending_action = Some(
+                                                                        UiAction::DeleteServer(idx),
+                                                                    );
+                                                                    ui.close_menu();
+                                                                }
+                                                            },
+                                                        );
+                                                    },
+                                                );
                                             });
                                         });
 
@@ -1189,7 +1291,7 @@ impl eframe::App for LiteSshApp {
 
                     self.hovered_server = next_hover;
                     ui.painter().vline(
-                        rect.right() + 12.0,
+                        rect.right() + 14.0,
                         rect.y_range(),
                         Stroke::new(1.0, p.border_subtle),
                     );
@@ -1199,18 +1301,18 @@ impl eframe::App for LiteSshApp {
         if self.show_files {
             egui::SidePanel::right("file_manager")
                 .default_width(348.0)
-                .min_width(265.0)
+                .min_width(270.0)
                 .max_width(540.0)
                 .resizable(true)
                 .frame(
                     Frame::none()
                         .fill(p.bg_sidebar)
-                        .inner_margin(Margin::same(12.0)),
+                        .inner_margin(Margin::same(14.0)),
                 )
                 .show(ctx, |ui| {
                     let rect = ui.max_rect();
                     ui.painter().vline(
-                        rect.left() - 12.0,
+                        rect.left() - 14.0,
                         rect.y_range(),
                         Stroke::new(1.0, p.border_subtle),
                     );
@@ -1288,7 +1390,7 @@ impl eframe::App for LiteSshApp {
                                         RichText::new(&self.text.fm_new_folder).size(11.5),
                                     )
                                     .fill(p.bg_card)
-                                    .stroke(Stroke::new(1.0, p.border))
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
                                     .rounding(Rounding::same(7.0)),
                                 )
                                 .clicked()
@@ -1306,7 +1408,7 @@ impl eframe::App for LiteSshApp {
                                         RichText::new(&self.text.fm_new_file).size(11.5),
                                     )
                                     .fill(p.bg_card)
-                                    .stroke(Stroke::new(1.0, p.border))
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
                                     .rounding(Rounding::same(7.0)),
                                 )
                                 .clicked()
@@ -1327,7 +1429,7 @@ impl eframe::App for LiteSshApp {
                             .add(
                                 egui::Button::new(RichText::new(&self.text.fm_up).size(11.5))
                                     .fill(p.bg_card)
-                                    .stroke(Stroke::new(1.0, p.border))
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
                                     .rounding(Rounding::same(7.0)),
                             )
                             .clicked()
@@ -1340,7 +1442,7 @@ impl eframe::App for LiteSshApp {
                             .add(
                                 egui::Button::new(RichText::new(&self.text.fm_refresh).size(11.5))
                                     .fill(p.bg_card)
-                                    .stroke(Stroke::new(1.0, p.border))
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
                                     .rounding(Rounding::same(7.0)),
                             )
                             .clicked()
@@ -1365,9 +1467,10 @@ impl eframe::App for LiteSshApp {
                                 } else {
                                     p.bg_card
                                 })
-                                .stroke(Stroke::new(1.0, p.border))
+                                .stroke(Stroke::new(1.0, p.border_subtle))
                                 .rounding(Rounding::same(7.0)),
                             )
+                            .on_hover_text("Show / hide hidden files")
                             .clicked()
                         {
                             self.show_hidden_files = !self.show_hidden_files;
@@ -1392,7 +1495,7 @@ impl eframe::App for LiteSshApp {
                             .hint_text(&self.text.fm_filter)
                             .desired_width(f32::INFINITY),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
                     if let Some(busy) = &fm_snap.busy_message {
                         ui.label(RichText::new(busy).color(p.warn).size(11.5));
@@ -1448,146 +1551,274 @@ impl eframe::App for LiteSshApp {
                                         .fill(row_bg)
                                         .stroke(Stroke::new(1.0, row_border))
                                         .rounding(Rounding::same(9.0))
-                                        .inner_margin(Margin::symmetric(9.0, 6.0))
+                                        .inner_margin(Margin::symmetric(8.0, 5.0))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
-                                            let row_resp = ui
-                                                .horizontal(|ui| {
-                                                    let (badge, badge_color) = entry_badge(
-                                                        &entry.name,
-                                                        entry.is_dir,
-                                                        entry.is_symlink,
-                                                        &p,
-                                                    );
-
-                                                    ui.label(
-                                                        RichText::new(badge)
-                                                            .color(badge_color)
-                                                            .monospace()
-                                                            .strong()
-                                                            .size(10.0),
-                                                    );
-
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&entry.name)
-                                                                .color(p.text_primary)
-                                                                .size(12.5),
-                                                        )
-                                                        .truncate(),
-                                                    );
-
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
+                                            ui.horizontal(|ui| {
+                                                let main_w = (ui.available_width() - 88.0).max(90.0);
+                                                let row_resp = ui
+                                                    .allocate_ui_with_layout(
+                                                        Vec2::new(main_w, 22.0),
+                                                        egui::Layout::left_to_right(
                                                             egui::Align::Center,
                                                         ),
                                                         |ui| {
-                                                            let meta_str = if entry.is_dir {
-                                                                format!(
-                                                                    "{:03o}",
-                                                                    entry.permissions & 0o777
+                                                            draw_entry_icon(
+                                                                ui,
+                                                                entry.is_dir,
+                                                                entry.is_symlink,
+                                                                &p,
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&entry.name)
+                                                                        .color(p.text_primary)
+                                                                        .size(12.5),
                                                                 )
-                                                            } else {
-                                                                format_size(entry.size)
-                                                            };
-                                                            ui.label(
-                                                                RichText::new(meta_str)
-                                                                    .color(p.text_secondary)
-                                                                    .monospace()
-                                                                    .size(10.5),
+                                                                .truncate(),
                                                             );
                                                         },
-                                                    );
-                                                })
-                                                .response
-                                                .interact(egui::Sense::click());
+                                                    )
+                                                    .response
+                                                    .interact(egui::Sense::click());
 
-                                            if row_resp.hovered() {
-                                                next_hover = Some(row_idx);
-                                            }
-                                            if row_resp.clicked() {
-                                                if entry.is_dir {
-                                                    pending_action = Some(UiAction::FmNavigate(
-                                                        active_idx,
-                                                        entry.path.clone(),
-                                                    ));
-                                                } else {
-                                                    pending_action = Some(UiAction::FmOpenEditor(
-                                                        active_idx,
-                                                        entry.path.clone(),
-                                                        entry.name.clone(),
-                                                    ));
+                                                if row_resp.hovered() {
+                                                    next_hover = Some(row_idx);
                                                 }
-                                            }
+                                                if row_resp.clicked() {
+                                                    if entry.is_dir {
+                                                        pending_action = Some(
+                                                            UiAction::FmNavigate(
+                                                                active_idx,
+                                                                entry.path.clone(),
+                                                            ),
+                                                        );
+                                                    } else {
+                                                        pending_action = Some(
+                                                            UiAction::FmOpenEditor(
+                                                                active_idx,
+                                                                entry.path.clone(),
+                                                                entry.name.clone(),
+                                                            ),
+                                                        );
+                                                    }
+                                                }
 
-                                            row_resp.context_menu(|ui| {
-                                                if entry.is_dir {
+                                                row_resp.context_menu(|ui| {
+                                                    if entry.is_dir {
+                                                        if ui
+                                                            .button(&self.text.fm_cd_terminal)
+                                                            .clicked()
+                                                        {
+                                                            pending_action = Some(
+                                                                UiAction::FmCdTerminal(
+                                                                    active_idx,
+                                                                    entry.path.clone(),
+                                                                ),
+                                                            );
+                                                            ui.close_menu();
+                                                        }
+                                                    } else {
+                                                        if ui.button(&self.text.fm_edit).clicked()
+                                                        {
+                                                            pending_action = Some(
+                                                                UiAction::FmOpenEditor(
+                                                                    active_idx,
+                                                                    entry.path.clone(),
+                                                                    entry.name.clone(),
+                                                                ),
+                                                            );
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui
+                                                            .button(&self.text.fm_download)
+                                                            .clicked()
+                                                        {
+                                                            pending_action = Some(
+                                                                UiAction::FmDownloadDialog(
+                                                                    active_idx,
+                                                                    entry.path.clone(),
+                                                                    entry.name.clone(),
+                                                                ),
+                                                            );
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                    if ui.button(&self.text.fm_copy_path).clicked()
+                                                    {
+                                                        pending_action = Some(
+                                                            UiAction::FmCopyPath(
+                                                                entry.path.clone(),
+                                                            ),
+                                                        );
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button(&self.text.fm_rename).clicked() {
+                                                        pending_action = Some(
+                                                            UiAction::FmOpenDialog(
+                                                                FmDialog::Rename {
+                                                                    parent_dir: current_dir.clone(),
+                                                                    old_path: entry.path.clone(),
+                                                                    new_name: entry.name.clone(),
+                                                                },
+                                                            ),
+                                                        );
+                                                        ui.close_menu();
+                                                    }
+                                                    ui.separator();
                                                     if ui
-                                                        .button(&self.text.fm_cd_terminal)
+                                                        .button(
+                                                            RichText::new(&self.text.btn_delete)
+                                                                .color(p.err),
+                                                        )
                                                         .clicked()
                                                     {
-                                                        pending_action =
-                                                            Some(UiAction::FmCdTerminal(
-                                                                active_idx,
-                                                                entry.path.clone(),
-                                                            ));
+                                                        pending_action = Some(
+                                                            UiAction::FmOpenDialog(
+                                                                FmDialog::ConfirmDelete {
+                                                                    parent_dir: current_dir.clone(),
+                                                                    path: entry.path.clone(),
+                                                                    name: entry.name.clone(),
+                                                                    is_dir: entry.is_dir,
+                                                                },
+                                                            ),
+                                                        );
                                                         ui.close_menu();
                                                     }
-                                                } else {
-                                                    if ui.button(&self.text.fm_edit).clicked() {
-                                                        pending_action =
-                                                            Some(UiAction::FmOpenEditor(
-                                                                active_idx,
-                                                                entry.path.clone(),
-                                                                entry.name.clone(),
-                                                            ));
-                                                        ui.close_menu();
-                                                    }
-                                                    if ui.button(&self.text.fm_download).clicked() {
-                                                        pending_action =
-                                                            Some(UiAction::FmDownloadDialog(
-                                                                active_idx,
-                                                                entry.path.clone(),
-                                                                entry.name.clone(),
-                                                            ));
-                                                        ui.close_menu();
-                                                    }
-                                                }
+                                                });
 
-                                                if ui.button(&self.text.fm_copy_path).clicked() {
-                                                    pending_action = Some(UiAction::FmCopyPath(
-                                                        entry.path.clone(),
-                                                    ));
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button(&self.text.fm_rename).clicked() {
-                                                    pending_action = Some(UiAction::FmOpenDialog(
-                                                        FmDialog::Rename {
-                                                            parent_dir: current_dir.clone(),
-                                                            old_path: entry.path.clone(),
-                                                            new_name: entry.name.clone(),
-                                                        },
-                                                    ));
-                                                    ui.close_menu();
-                                                }
-                                                ui.separator();
-                                                if ui
-                                                    .button(
-                                                        RichText::new(&self.text.btn_delete)
-                                                            .color(p.err),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    pending_action = Some(UiAction::FmOpenDialog(
-                                                        FmDialog::ConfirmDelete {
-                                                            parent_dir: current_dir.clone(),
-                                                            path: entry.path.clone(),
-                                                            name: entry.name.clone(),
-                                                            is_dir: entry.is_dir,
-                                                        },
-                                                    ));
-                                                    ui.close_menu();
-                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.menu_button(
+                                                            RichText::new("...")
+                                                                .color(p.text_secondary)
+                                                                .size(12.0),
+                                                            |ui| {
+                                                                if entry.is_dir {
+                                                                    if ui
+                                                                        .button(
+                                                                            &self
+                                                                                .text
+                                                                                .fm_cd_terminal,
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        pending_action = Some(
+                                                                            UiAction::FmCdTerminal(
+                                                                                active_idx,
+                                                                                entry.path.clone(),
+                                                                            ),
+                                                                        );
+                                                                        ui.close_menu();
+                                                                    }
+                                                                } else {
+                                                                    if ui
+                                                                        .button(&self.text.fm_edit)
+                                                                        .clicked()
+                                                                    {
+                                                                        pending_action = Some(
+                                                                            UiAction::FmOpenEditor(
+                                                                                active_idx,
+                                                                                entry.path.clone(),
+                                                                                entry.name.clone(),
+                                                                            ),
+                                                                        );
+                                                                        ui.close_menu();
+                                                                    }
+                                                                    if ui
+                                                                        .button(
+                                                                            &self.text.fm_download,
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        pending_action = Some(
+                                                                            UiAction::FmDownloadDialog(
+                                                                                active_idx,
+                                                                                entry.path.clone(),
+                                                                                entry.name.clone(),
+                                                                            ),
+                                                                        );
+                                                                        ui.close_menu();
+                                                                    }
+                                                                }
+                                                                if ui
+                                                                    .button(&self.text.fm_copy_path)
+                                                                    .clicked()
+                                                                {
+                                                                    pending_action = Some(
+                                                                        UiAction::FmCopyPath(
+                                                                            entry.path.clone(),
+                                                                        ),
+                                                                    );
+                                                                    ui.close_menu();
+                                                                }
+                                                                if ui
+                                                                    .button(&self.text.fm_rename)
+                                                                    .clicked()
+                                                                {
+                                                                    pending_action = Some(
+                                                                        UiAction::FmOpenDialog(
+                                                                            FmDialog::Rename {
+                                                                                parent_dir:
+                                                                                    current_dir
+                                                                                        .clone(),
+                                                                                old_path: entry
+                                                                                    .path
+                                                                                    .clone(),
+                                                                                new_name: entry
+                                                                                    .name
+                                                                                    .clone(),
+                                                                            },
+                                                                        ),
+                                                                    );
+                                                                    ui.close_menu();
+                                                                }
+                                                                ui.separator();
+                                                                if ui
+                                                                    .button(
+                                                                        RichText::new(
+                                                                            &self.text.btn_delete,
+                                                                        )
+                                                                        .color(p.err),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    pending_action = Some(
+                                                                        UiAction::FmOpenDialog(
+                                                                            FmDialog::ConfirmDelete {
+                                                                                parent_dir:
+                                                                                    current_dir
+                                                                                        .clone(),
+                                                                                path: entry
+                                                                                    .path
+                                                                                    .clone(),
+                                                                                name: entry
+                                                                                    .name
+                                                                                    .clone(),
+                                                                                is_dir: entry
+                                                                                    .is_dir,
+                                                                            },
+                                                                        ),
+                                                                    );
+                                                                    ui.close_menu();
+                                                                }
+                                                            },
+                                                        );
+
+                                                        if !entry.is_dir {
+                                                            ui.label(
+                                                                RichText::new(format_size(
+                                                                    entry.size,
+                                                                ))
+                                                                .color(p.text_secondary)
+                                                                .size(10.5),
+                                                            );
+                                                        }
+                                                    },
+                                                );
                                             });
                                         });
 
@@ -1609,9 +1840,9 @@ impl eframe::App for LiteSshApp {
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("{visible_count} items  |  Drop to upload"))
+                                RichText::new(format!("{visible_count} items"))
                                     .color(p.text_secondary)
-                                    .size(10.5),
+                                    .size(11.0),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -1621,7 +1852,7 @@ impl eframe::App for LiteSshApp {
                                             egui::Button::new(
                                                 RichText::new(&self.text.fm_cd_terminal)
                                                     .color(p.accent)
-                                                    .size(10.5),
+                                                    .size(11.0),
                                             )
                                             .frame(false),
                                         )
@@ -1646,19 +1877,19 @@ impl eframe::App for LiteSshApp {
             .frame(
                 Frame::none()
                     .fill(p.bg_terminal)
-                    .inner_margin(Margin::same(14.0)),
+                    .inner_margin(Margin::same(16.0)),
             )
             .show(ctx, |ui| {
                 let Some(active_idx) = self.active_tab else {
                     ui.vertical_centered(|ui| {
-                        ui.add_space((ui.available_height() * 0.28).max(32.0));
+                        ui.add_space((ui.available_height() * 0.22).max(28.0));
                         Frame::none()
                             .fill(p.bg_sidebar)
                             .stroke(Stroke::new(1.0, p.border_subtle))
                             .rounding(Rounding::same(16.0))
-                            .inner_margin(Margin::symmetric(32.0, 26.0))
+                            .inner_margin(Margin::symmetric(32.0, 28.0))
                             .show(ui, |ui| {
-                                ui.set_max_width(420.0);
+                                ui.set_width(380.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
                                         RichText::new(">_")
@@ -1672,22 +1903,61 @@ impl eframe::App for LiteSshApp {
                                         RichText::new(&self.text.empty_title)
                                             .color(p.text_primary)
                                             .strong()
-                                            .size(19.0),
+                                            .size(20.0),
                                     );
-                                    ui.add_space(6.0);
+                                    ui.add_space(4.0);
                                     ui.label(
                                         RichText::new(&self.text.empty_subtitle)
                                             .color(p.text_secondary)
                                             .size(13.0),
                                     );
-                                    ui.add_space(16.0);
+
+                                    if !self.config.servers.is_empty() {
+                                        ui.add_space(18.0);
+                                        ui.label(
+                                            RichText::new(&self.text.quick_connect)
+                                                .color(p.text_secondary)
+                                                .size(11.5),
+                                        );
+                                        ui.add_space(8.0);
+                                        for (idx, srv) in
+                                            self.config.servers.iter().enumerate().take(4)
+                                        {
+                                            if ui
+                                                .add_sized(
+                                                    [ui.available_width(), 34.0],
+                                                    egui::Button::new(
+                                                        RichText::new(format!(
+                                                            "{}   ·   {}@{}",
+                                                            srv.name, srv.username, srv.host
+                                                        ))
+                                                        .color(p.text_primary)
+                                                        .size(12.5),
+                                                    )
+                                                    .fill(p.bg_card)
+                                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                                    .rounding(Rounding::same(9.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                pending_action = Some(UiAction::Connect(idx));
+                                            }
+                                            ui.add_space(4.0);
+                                        }
+                                    }
+
+                                    ui.add_space(14.0);
                                     if ui
-                                        .add(
+                                        .add_sized(
+                                            [ui.available_width(), 36.0],
                                             egui::Button::new(
-                                                RichText::new(format!("+  {}", self.text.add_server))
-                                                    .color(p.accent_text)
-                                                    .strong()
-                                                    .size(13.0),
+                                                RichText::new(format!(
+                                                    "+  {}",
+                                                    self.text.add_server
+                                                ))
+                                                .color(p.accent_text)
+                                                .strong()
+                                                .size(13.0),
                                             )
                                             .fill(p.accent)
                                             .stroke(Stroke::NONE)
@@ -1710,7 +1980,7 @@ impl eframe::App for LiteSshApp {
                 let status = session.status();
                 let mut banner_height = 0.0;
                 if let SessionStatus::Disconnected(reason) = &status {
-                    banner_height = 40.0;
+                    banner_height = 42.0;
                     Frame::none()
                         .fill(p.bg_card)
                         .stroke(Stroke::new(1.0, p.err))
@@ -1819,7 +2089,7 @@ impl eframe::App for LiteSshApp {
                         p.cursor_fg,
                         session.selection,
                         p.selection_bg,
-                        self.config.dark_mode,
+                        theme_mode.is_dark(),
                     )
                 } else {
                     egui::text::LayoutJob::default()
@@ -2041,7 +2311,7 @@ impl eframe::App for LiteSshApp {
             let mut close_ed = false;
             let mut do_save = save_pressed;
 
-            egui::Window::new(format!("{}  -  {}", ed.name, ed.path))
+            egui::Window::new(format!("{}  ·  {}", ed.name, ed.path))
                 .open(&mut keep_open)
                 .collapsible(false)
                 .resizable(true)
@@ -2114,7 +2384,7 @@ impl eframe::App for LiteSshApp {
                         .rounding(Rounding::same(14.0))
                         .inner_margin(Margin::same(14.0))
                         .show(ui, |ui| {
-                            ui.set_width(470.0);
+                            ui.set_width(460.0);
 
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -2272,7 +2542,7 @@ impl eframe::App for LiteSshApp {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.new_snippet_cmd)
                                         .hint_text(&self.text.snippet_cmd)
-                                        .desired_width(250.0),
+                                        .desired_width(240.0),
                                 );
                                 if ui
                                     .add(
@@ -2302,7 +2572,8 @@ impl eframe::App for LiteSshApp {
         }
 
         if self.show_modal {
-            let modal_title = if self.form.editing_id.is_some() {
+            let editing_id = self.form.editing_id.clone();
+            let modal_title = if editing_id.is_some() {
                 self.text.edit_server.clone()
             } else {
                 self.text.add_server.clone()
@@ -2311,6 +2582,8 @@ impl eframe::App for LiteSshApp {
             let mut keep_open = self.show_modal;
             let mut should_save = false;
             let mut should_cancel = false;
+            let mut should_delete = false;
+            let mut browse_key = false;
 
             egui::Window::new(modal_title)
                 .open(&mut keep_open)
@@ -2318,18 +2591,24 @@ impl eframe::App for LiteSshApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_min_width(350.0);
+                    ui.set_min_width(360.0);
                     ui.add_space(4.0);
                     egui::Grid::new("server_form_grid")
                         .num_columns(2)
                         .spacing([12.0, 10.0])
                         .show(ui, |ui| {
                             ui.label(&self.text.field_name);
-                            ui.text_edit_singleline(&mut self.form.name);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.name)
+                                    .hint_text("My Server"),
+                            );
                             ui.end_row();
 
                             ui.label(&self.text.field_host);
-                            ui.text_edit_singleline(&mut self.form.host);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.host)
+                                    .hint_text("192.168.1.10"),
+                            );
                             ui.end_row();
 
                             ui.label(&self.text.field_port);
@@ -2337,7 +2616,10 @@ impl eframe::App for LiteSshApp {
                             ui.end_row();
 
                             ui.label(&self.text.field_username);
-                            ui.text_edit_singleline(&mut self.form.username);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.username)
+                                    .hint_text("root"),
+                            );
                             ui.end_row();
 
                             ui.label(&self.text.field_auth);
@@ -2357,13 +2639,22 @@ impl eframe::App for LiteSshApp {
 
                             if self.form.use_key {
                                 ui.label(&self.text.field_key_path);
-                                ui.text_edit_singleline(&mut self.form.key_path);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.form.key_path)
+                                            .desired_width(160.0),
+                                    );
+                                    if ui.button(&self.text.btn_browse).clicked() {
+                                        browse_key = true;
+                                    }
+                                });
                                 ui.end_row();
 
                                 ui.label(&self.text.field_passphrase);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.form.passphrase)
-                                        .password(true),
+                                        .password(true)
+                                        .hint_text("Optional"),
                                 );
                                 ui.end_row();
                             } else {
@@ -2376,31 +2667,61 @@ impl eframe::App for LiteSshApp {
                             }
                         });
 
-                    ui.add_space(14.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(&self.text.btn_save)
-                                        .color(p.accent_text)
-                                        .strong(),
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        if editing_id.is_some() {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&self.text.btn_delete).color(p.err),
+                                    )
+                                    .fill(p.bg_card)
+                                    .stroke(Stroke::new(1.0, p.border_subtle))
+                                    .rounding(Rounding::same(8.0)),
                                 )
-                                .fill(p.accent)
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(8.0)),
-                            )
-                            .clicked()
-                        {
-                            should_save = true;
+                                .clicked()
+                            {
+                                should_delete = true;
+                            }
                         }
-                        if ui.button(&self.text.btn_cancel).clicked() {
-                            should_cancel = true;
-                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&self.text.btn_save)
+                                            .color(p.accent_text)
+                                            .strong(),
+                                    )
+                                    .fill(p.accent)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(8.0)),
+                                )
+                                .clicked()
+                            {
+                                should_save = true;
+                            }
+                            if ui.button(&self.text.btn_cancel).clicked() {
+                                should_cancel = true;
+                            }
+                        });
                     });
                 });
 
             self.show_modal = keep_open && !should_cancel;
-            if should_save {
+            if browse_key {
+                let tx = self.key_picker_tx.clone();
+                std::thread::spawn(move || {
+                    if let Some(path) = rfd::FileDialog::new().pick_file() {
+                        let _ = tx.send(path.to_string_lossy().to_string());
+                    }
+                });
+            }
+            if should_delete {
+                if let Some(id) = editing_id {
+                    self.delete_server_by_id(&id);
+                }
+            } else if should_save {
                 self.save_form();
             }
         }

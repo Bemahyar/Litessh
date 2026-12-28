@@ -13,6 +13,28 @@ fn default_font_size() -> f32 {
     14.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    Black,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub fn is_dark(self) -> bool {
+        self != ThemeMode::Light
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ThemeMode::Black => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Black,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthMethod {
     Password,
@@ -38,6 +60,8 @@ pub struct Snippet {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub theme: Option<ThemeMode>,
     #[serde(default = "default_dark_mode")]
     pub dark_mode: bool,
     #[serde(default = "default_font_size")]
@@ -53,6 +77,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            theme: Some(ThemeMode::Black),
             dark_mode: true,
             font_size: 14.0,
             servers: Vec::new(),
@@ -72,7 +97,7 @@ impl AppConfig {
             },
             Snippet {
                 id: Uuid::new_v4().to_string(),
-                name: "Disk Usage".to_string(),
+                name: "Disk Space".to_string(),
                 command: "df -h".to_string(),
             },
             Snippet {
@@ -82,10 +107,28 @@ impl AppConfig {
             },
             Snippet {
                 id: Uuid::new_v4().to_string(),
-                name: "Listening Ports".to_string(),
+                name: "Open Ports".to_string(),
                 command: "ss -tulpn".to_string(),
             },
         ]
+    }
+
+    pub fn theme_mode(&self) -> ThemeMode {
+        if let Some(t) = self.theme {
+            t
+        } else if self.dark_mode {
+            ThemeMode::Black
+        } else {
+            ThemeMode::Light
+        }
+    }
+
+    pub fn cycle_theme(&mut self) -> ThemeMode {
+        let next = self.theme_mode().next();
+        self.theme = Some(next);
+        self.dark_mode = next.is_dark();
+        self.save();
+        next
     }
 
     fn file_path() -> PathBuf {
@@ -98,6 +141,13 @@ impl AppConfig {
         if let Ok(content) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&content) {
                 cfg.font_size = cfg.font_size.clamp(11.0, 22.0);
+                if cfg.theme.is_none() {
+                    cfg.theme = Some(if cfg.dark_mode {
+                        ThemeMode::Black
+                    } else {
+                        ThemeMode::Light
+                    });
+                }
                 if !cfg.snippets_initialized {
                     cfg.snippets = Self::default_snippets();
                     cfg.snippets_initialized = true;
