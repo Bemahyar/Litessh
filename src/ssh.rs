@@ -1,4 +1,5 @@
 use crate::config::{AuthMethod, ServerProfile};
+use crate::sftp::{run_sftp_worker, FileManagerState, SftpCommand};
 use crate::terminal::Selection;
 use async_trait::async_trait;
 use russh::client;
@@ -22,7 +23,7 @@ pub enum SshCommand {
     Disconnect,
 }
 
-struct ClientHandler;
+pub(crate) struct ClientHandler;
 
 #[async_trait]
 impl client::Handler for ClientHandler {
@@ -41,6 +42,8 @@ pub struct TerminalSession {
     pub parser: Arc<Mutex<vt100::Parser>>,
     pub status: Arc<Mutex<SessionStatus>>,
     pub tx: mpsc::UnboundedSender<SshCommand>,
+    pub sftp_tx: mpsc::UnboundedSender<SftpCommand>,
+    pub fm_state: Arc<Mutex<FileManagerState>>,
     pub last_size: (u16, u16),
     pub scrollback: usize,
     pub selection: Option<Selection>,
@@ -57,10 +60,13 @@ impl TerminalSession {
     ) -> Self {
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 3000)));
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
+        let fm_state = Arc::new(Mutex::new(FileManagerState::default()));
         let (tx, rx) = mpsc::unbounded_channel::<SshCommand>();
+        let (sftp_tx, sftp_rx) = mpsc::unbounded_channel::<SftpCommand>();
 
         let parser_clone = Arc::clone(&parser);
         let status_clone = Arc::clone(&status);
+        let fm_clone = Arc::clone(&fm_state);
         let profile_clone = profile.clone();
 
         rt.spawn(async move {
@@ -72,6 +78,8 @@ impl TerminalSession {
                 Arc::clone(&parser_clone),
                 Arc::clone(&status_clone),
                 rx,
+                sftp_rx,
+                fm_clone,
                 ctx.clone(),
             )
             .await;
@@ -92,6 +100,8 @@ impl TerminalSession {
             parser,
             status,
             tx,
+            sftp_tx,
+            fm_state,
             last_size: (rows, cols),
             scrollback: 0,
             selection: None,
@@ -105,12 +115,18 @@ impl TerminalSession {
         self.parser = fresh.parser;
         self.status = fresh.status;
         self.tx = fresh.tx;
+        self.sftp_tx = fresh.sftp_tx;
+        self.fm_state = fresh.fm_state;
         self.scrollback = 0;
         self.selection = None;
     }
 
     pub fn send_input(&self, data: Vec<u8>) {
         let _ = self.tx.send(SshCommand::Input(data));
+    }
+
+    pub fn send_sftp(&self, cmd: SftpCommand) {
+        let _ = self.sftp_tx.send(cmd);
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -145,6 +161,8 @@ async fn run_session(
     parser: Arc<Mutex<vt100::Parser>>,
     status: Arc<Mutex<SessionStatus>>,
     mut rx: mpsc::UnboundedReceiver<SshCommand>,
+    sftp_rx: mpsc::UnboundedReceiver<SftpCommand>,
+    fm_state: Arc<Mutex<FileManagerState>>,
     ctx: egui::Context,
 ) -> Result<(), String> {
     let mut cfg = client::Config::default();
@@ -184,6 +202,8 @@ async fn run_session(
         return Err("Authentication rejected".to_string());
     }
 
+    let handle = Arc::new(handle);
+
     let mut channel = handle
         .channel_open_session()
         .await
@@ -206,6 +226,12 @@ async fn run_session(
         .request_shell(false)
         .await
         .map_err(|e| format!("Shell request error: {e}"))?;
+
+    let sftp_handle = Arc::clone(&handle);
+    let sftp_ctx = ctx.clone();
+    let sftp_task = tokio::spawn(async move {
+        run_sftp_worker(sftp_handle, sftp_rx, fm_state, sftp_ctx).await;
+    });
 
     if let Ok(mut st) = status.lock() {
         *st = SessionStatus::Connected;
@@ -249,5 +275,6 @@ async fn run_session(
         }
     }
 
+    sftp_task.abort();
     Ok(())
 }

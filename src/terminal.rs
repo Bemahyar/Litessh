@@ -283,6 +283,9 @@ pub fn collect_input_bytes(ctx: &egui::Context) -> TerminalInput {
                     copy_requested = true;
                     continue;
                 }
+                if key_mod.ctrl && key_mod.shift && key == Key::E {
+                    continue;
+                }
                 if key_mod.ctrl && (key == Key::V || key == Key::K || key == Key::B) {
                     continue;
                 }

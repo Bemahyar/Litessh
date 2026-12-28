@@ -1,11 +1,13 @@
 use crate::config::{AppConfig, AuthMethod, ServerProfile, Snippet};
 use crate::i18n::TextConfig;
+use crate::sftp::{format_size, parent_remote_path, FileManagerState, SftpCommand};
 use crate::ssh::{SessionStatus, TerminalSession};
 use crate::terminal::{
     build_layout_job, collect_input_bytes, extract_selected_text, CellPos, Selection,
 };
 use crate::theme::{apply_theme, Palette};
 use egui::{Color32, FontId, Frame, Key, Margin, PointerButton, RichText, Rounding, Stroke, Vec2};
+use std::path::PathBuf;
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
@@ -37,6 +39,36 @@ impl Default for ServerForm {
     }
 }
 
+enum FmDialog {
+    NewFolder {
+        parent_dir: String,
+        name: String,
+    },
+    NewFile {
+        parent_dir: String,
+        name: String,
+    },
+    Rename {
+        parent_dir: String,
+        old_path: String,
+        new_name: String,
+    },
+    ConfirmDelete {
+        parent_dir: String,
+        path: String,
+        name: String,
+        is_dir: bool,
+    },
+}
+
+struct EditorState {
+    session_idx: usize,
+    parent_dir: String,
+    path: String,
+    name: String,
+    content: String,
+}
+
 enum UiAction {
     Connect(usize),
     EditServer(usize),
@@ -49,6 +81,13 @@ enum UiAction {
     CopySelection(usize),
     PasteClipboard(usize),
     ClearTerminal(usize),
+    FmNavigate(usize, String),
+    FmUploadDialog(usize, String),
+    FmDownloadDialog(usize, String, String),
+    FmOpenEditor(usize, String, String),
+    FmCdTerminal(usize, String),
+    FmCopyPath(String),
+    FmOpenDialog(FmDialog),
 }
 
 pub struct LiteSshApp {
@@ -58,6 +97,8 @@ pub struct LiteSshApp {
     sessions: Vec<TerminalSession>,
     active_tab: Option<usize>,
     show_sidebar: bool,
+    show_files: bool,
+    show_hidden_files: bool,
     show_modal: bool,
     show_palette: bool,
     palette_just_opened: bool,
@@ -66,6 +107,13 @@ pub struct LiteSshApp {
     new_snippet_cmd: String,
     server_search: String,
     hovered_server: Option<usize>,
+    fm_path_input: String,
+    fm_last_synced_path: String,
+    fm_last_session: Option<usize>,
+    fm_filter: String,
+    fm_hovered_row: Option<usize>,
+    fm_dialog: Option<FmDialog>,
+    editor: Option<EditorState>,
     form: ServerForm,
 }
 
@@ -81,6 +129,8 @@ impl LiteSshApp {
             sessions: Vec::new(),
             active_tab: None,
             show_sidebar: true,
+            show_files: false,
+            show_hidden_files: true,
             show_modal: false,
             show_palette: false,
             palette_just_opened: false,
@@ -89,8 +139,22 @@ impl LiteSshApp {
             new_snippet_cmd: String::new(),
             server_search: String::new(),
             hovered_server: None,
+            fm_path_input: String::new(),
+            fm_last_synced_path: String::new(),
+            fm_last_session: None,
+            fm_filter: String::new(),
+            fm_hovered_row: None,
+            fm_dialog: None,
+            editor: None,
             form: ServerForm::default(),
         }
+    }
+
+    fn any_overlay_open(&self) -> bool {
+        self.show_modal
+            || self.show_palette
+            || self.fm_dialog.is_some()
+            || self.editor.is_some()
     }
 
     fn open_new_modal(&mut self) {
@@ -127,6 +191,28 @@ impl LiteSshApp {
         if self.show_palette {
             self.palette_query.clear();
             self.palette_just_opened = true;
+        }
+    }
+
+    fn toggle_files(&mut self) {
+        self.show_files = !self.show_files;
+        if self.show_files {
+            self.ensure_fm_initialized();
+        }
+    }
+
+    fn ensure_fm_initialized(&self) {
+        if let Some(active_idx) = self.active_tab {
+            if let Some(session) = self.sessions.get(active_idx) {
+                let needs_init = session
+                    .fm_state
+                    .lock()
+                    .map(|st| !st.initialized && !st.loading)
+                    .unwrap_or(false);
+                if needs_init {
+                    session.send_sftp(SftpCommand::Init);
+                }
+            }
         }
     }
 
@@ -216,6 +302,9 @@ impl LiteSshApp {
                         TerminalSession::connect(&self.rt, ctx.clone(), profile, secret, 32, 100);
                     self.sessions.push(session);
                     self.active_tab = Some(self.sessions.len() - 1);
+                    if self.show_files {
+                        self.ensure_fm_initialized();
+                    }
                 }
             }
             UiAction::EditServer(idx) => {
@@ -231,12 +320,17 @@ impl LiteSshApp {
             UiAction::SelectTab(idx) => {
                 if idx < self.sessions.len() {
                     self.active_tab = Some(idx);
+                    if self.show_files {
+                        self.ensure_fm_initialized();
+                    }
                 }
             }
             UiAction::CloseTab(idx) => {
                 if idx < self.sessions.len() {
                     let session = self.sessions.remove(idx);
                     session.disconnect();
+                    self.editor = None;
+                    self.fm_dialog = None;
                     if self.sessions.is_empty() {
                         self.active_tab = None;
                     } else if let Some(active) = self.active_tab {
@@ -250,6 +344,9 @@ impl LiteSshApp {
                 if let Some(session) = self.sessions.get_mut(idx) {
                     let secret = AppConfig::load_secret(&session.profile.id);
                     session.reconnect(&self.rt, ctx.clone(), secret);
+                    if self.show_files {
+                        session.send_sftp(SftpCommand::Init);
+                    }
                 }
             }
             UiAction::RunCommand(cmd) => {
@@ -308,6 +405,59 @@ impl LiteSshApp {
                     session.send_input(vec![0x0c]);
                 }
             }
+            UiAction::FmNavigate(idx, path) => {
+                if let Some(session) = self.sessions.get(idx) {
+                    session.send_sftp(SftpCommand::List(path));
+                }
+            }
+            UiAction::FmUploadDialog(idx, remote_dir) => {
+                if let Some(session) = self.sessions.get(idx) {
+                    let tx = session.sftp_tx.clone();
+                    std::thread::spawn(move || {
+                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                            if !paths.is_empty() {
+                                let _ = tx.send(SftpCommand::Upload {
+                                    local_paths: paths,
+                                    remote_dir,
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+            UiAction::FmDownloadDialog(idx, remote_path, name) => {
+                if let Some(session) = self.sessions.get(idx) {
+                    let tx = session.sftp_tx.clone();
+                    std::thread::spawn(move || {
+                        if let Some(local_path) =
+                            rfd::FileDialog::new().set_file_name(&name).save_file()
+                        {
+                            let _ = tx.send(SftpCommand::Download {
+                                remote_path,
+                                local_path,
+                            });
+                        }
+                    });
+                }
+            }
+            UiAction::FmOpenEditor(idx, path, name) => {
+                if let Some(session) = self.sessions.get(idx) {
+                    session.send_sftp(SftpCommand::ReadFile { path, name });
+                }
+            }
+            UiAction::FmCdTerminal(idx, path) => {
+                if let Some(session) = self.sessions.get_mut(idx) {
+                    let escaped = path.replace('\'', "'\\''");
+                    let cmd = format!("cd '{escaped}'\r");
+                    session.send_input(cmd.into_bytes());
+                }
+            }
+            UiAction::FmCopyPath(path) => {
+                ctx.copy_text(path);
+            }
+            UiAction::FmOpenDialog(dialog) => {
+                self.fm_dialog = Some(dialog);
+            }
         }
     }
 }
@@ -317,24 +467,81 @@ impl eframe::App for LiteSshApp {
         let p = Palette::for_mode(self.config.dark_mode);
         let mut pending_action: Option<UiAction> = None;
 
-        let (toggle_palette, toggle_sidebar, zoom_in, zoom_out, zoom_reset, esc_pressed) =
-            ctx.input(|i| {
-                let ctrl = i.modifiers.ctrl;
-                (
-                    ctrl && i.key_pressed(Key::K),
-                    ctrl && i.key_pressed(Key::B),
-                    ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
-                    ctrl && i.key_pressed(Key::Minus),
-                    ctrl && i.key_pressed(Key::Num0),
-                    i.key_pressed(Key::Escape),
-                )
+        if let Some(active_idx) = self.active_tab {
+            let dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect()
             });
+            if !dropped.is_empty() {
+                if let Some(session) = self.sessions.get(active_idx) {
+                    let remote_dir = session
+                        .fm_state
+                        .lock()
+                        .map(|st| st.current_path.clone())
+                        .unwrap_or_default();
+                    self.show_files = true;
+                    session.send_sftp(SftpCommand::Upload {
+                        local_paths: dropped,
+                        remote_dir,
+                    });
+                }
+            }
 
-        if toggle_palette && !self.show_modal {
+            if let Some(session) = self.sessions.get(active_idx) {
+                if let Ok(mut st) = session.fm_state.lock() {
+                    if let Some(payload) = st.pending_editor.take() {
+                        let parent_dir = if st.current_path.is_empty() {
+                            parent_remote_path(&payload.path)
+                        } else {
+                            st.current_path.clone()
+                        };
+                        self.editor = Some(EditorState {
+                            session_idx: active_idx,
+                            parent_dir,
+                            path: payload.path,
+                            name: payload.name,
+                            content: payload.content,
+                        });
+                    }
+                }
+            }
+        }
+
+        let (
+            toggle_palette,
+            toggle_sidebar,
+            toggle_files,
+            zoom_in,
+            zoom_out,
+            zoom_reset,
+            esc_pressed,
+            save_pressed,
+        ) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl;
+            let shift = i.modifiers.shift;
+            (
+                ctrl && !shift && i.key_pressed(Key::K),
+                ctrl && !shift && i.key_pressed(Key::B),
+                ctrl && shift && i.key_pressed(Key::E),
+                ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
+                ctrl && i.key_pressed(Key::Minus),
+                ctrl && i.key_pressed(Key::Num0),
+                i.key_pressed(Key::Escape),
+                ctrl && !shift && i.key_pressed(Key::S),
+            )
+        });
+
+        if toggle_palette && !self.show_modal && self.editor.is_none() {
             self.toggle_palette();
         }
-        if toggle_sidebar && !self.show_modal && !self.show_palette {
+        if toggle_sidebar && !self.any_overlay_open() {
             self.show_sidebar = !self.show_sidebar;
+        }
+        if toggle_files && !self.show_modal && self.editor.is_none() {
+            self.toggle_files();
         }
         if zoom_in {
             self.adjust_font(1.0);
@@ -513,7 +720,37 @@ impl eframe::App for LiteSshApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(&self.text.btn_commands).size(12.0),
+                                    RichText::new(&self.text.btn_files)
+                                        .color(if self.show_files {
+                                            p.accent_text
+                                        } else {
+                                            p.text_primary
+                                        })
+                                        .size(12.0),
+                                )
+                                .fill(if self.show_files {
+                                    p.accent
+                                } else {
+                                    p.bg_card
+                                })
+                                .stroke(Stroke::new(1.0, p.border))
+                                .rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            self.toggle_files();
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(&self.text.btn_commands)
+                                        .color(if self.show_palette {
+                                            p.accent_text
+                                        } else {
+                                            p.text_primary
+                                        })
+                                        .size(12.0),
                                 )
                                 .fill(if self.show_palette {
                                     p.accent
@@ -639,8 +876,8 @@ impl eframe::App for LiteSshApp {
 
         if self.show_sidebar {
             egui::SidePanel::left("sidebar")
-                .default_width(244.0)
-                .min_width(200.0)
+                .default_width(240.0)
+                .min_width(190.0)
                 .max_width(340.0)
                 .resizable(true)
                 .frame(
@@ -696,89 +933,98 @@ impl eframe::App for LiteSshApp {
                         );
                     } else {
                         let mut shown = 0usize;
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for (idx, srv) in self.config.servers.iter().enumerate() {
-                                if !query.is_empty() {
-                                    let hay = format!("{} {} {}", srv.name, srv.host, srv.username)
-                                        .to_lowercase();
-                                    if !hay.contains(&query) {
-                                        continue;
+                        egui::ScrollArea::vertical()
+                            .id_salt("servers_scroll")
+                            .show(ui, |ui| {
+                                for (idx, srv) in self.config.servers.iter().enumerate() {
+                                    if !query.is_empty() {
+                                        let hay =
+                                            format!("{} {} {}", srv.name, srv.host, srv.username)
+                                                .to_lowercase();
+                                        if !hay.contains(&query) {
+                                            continue;
+                                        }
                                     }
-                                }
-                                shown += 1;
+                                    shown += 1;
 
-                                let is_hovered = self.hovered_server == Some(idx);
-                                let card_bg = if is_hovered { p.bg_card_hover } else { p.bg_card };
-                                let card_border = if is_hovered { p.accent } else { p.border };
+                                    let is_hovered = self.hovered_server == Some(idx);
+                                    let card_bg = if is_hovered {
+                                        p.bg_card_hover
+                                    } else {
+                                        p.bg_card
+                                    };
+                                    let card_border = if is_hovered { p.accent } else { p.border };
 
-                                let is_connected = self.sessions.iter().any(|s| {
-                                    s.profile.id == srv.id
-                                        && s.status() == SessionStatus::Connected
-                                });
-
-                                Frame::none()
-                                    .fill(card_bg)
-                                    .stroke(Stroke::new(1.0, card_border))
-                                    .rounding(Rounding::same(10.0))
-                                    .inner_margin(Margin::symmetric(10.0, 9.0))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        let resp = ui
-                                            .vertical(|ui| {
-                                                ui.horizontal(|ui| {
-                                                    if is_connected {
-                                                        let (d, _) = ui.allocate_exact_size(
-                                                            Vec2::splat(7.0),
-                                                            egui::Sense::hover(),
-                                                        );
-                                                        ui.painter().circle_filled(
-                                                            d.center(),
-                                                            3.2,
-                                                            p.ok,
-                                                        );
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(&srv.name)
-                                                            .color(p.text_primary)
-                                                            .strong()
-                                                            .size(13.5),
-                                                    );
-                                                });
-                                                ui.add_space(2.0);
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{}@{}:{}",
-                                                        srv.username, srv.host, srv.port
-                                                    ))
-                                                    .color(p.text_secondary)
-                                                    .size(11.5),
-                                                );
-                                            })
-                                            .response
-                                            .interact(egui::Sense::click());
-
-                                        if resp.hovered() {
-                                            next_hover = Some(idx);
-                                        }
-                                        if resp.clicked() {
-                                            pending_action = Some(UiAction::Connect(idx));
-                                        }
-
-                                        resp.context_menu(|ui| {
-                                            if ui.button(&self.text.edit_server).clicked() {
-                                                pending_action = Some(UiAction::EditServer(idx));
-                                                ui.close_menu();
-                                            }
-                                            if ui.button(&self.text.btn_delete).clicked() {
-                                                pending_action = Some(UiAction::DeleteServer(idx));
-                                                ui.close_menu();
-                                            }
-                                        });
+                                    let is_connected = self.sessions.iter().any(|s| {
+                                        s.profile.id == srv.id
+                                            && s.status() == SessionStatus::Connected
                                     });
 
-                                ui.add_space(6.0);
-                            }
-                        });
+                                    Frame::none()
+                                        .fill(card_bg)
+                                        .stroke(Stroke::new(1.0, card_border))
+                                        .rounding(Rounding::same(10.0))
+                                        .inner_margin(Margin::symmetric(10.0, 9.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            let resp = ui
+                                                .vertical(|ui| {
+                                                    ui.horizontal(|ui| {
+                                                        if is_connected {
+                                                            let (d, _) = ui.allocate_exact_size(
+                                                                Vec2::splat(7.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui.painter().circle_filled(
+                                                                d.center(),
+                                                                3.2,
+                                                                p.ok,
+                                                            );
+                                                        }
+                                                        ui.label(
+                                                            RichText::new(&srv.name)
+                                                                .color(p.text_primary)
+                                                                .strong()
+                                                                .size(13.5),
+                                                        );
+                                                    });
+                                                    ui.add_space(2.0);
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}@{}:{}",
+                                                            srv.username, srv.host, srv.port
+                                                        ))
+                                                        .color(p.text_secondary)
+                                                        .size(11.5),
+                                                    );
+                                                })
+                                                .response
+                                                .interact(egui::Sense::click());
+
+                                            if resp.hovered() {
+                                                next_hover = Some(idx);
+                                            }
+                                            if resp.clicked() {
+                                                pending_action = Some(UiAction::Connect(idx));
+                                            }
+
+                                            resp.context_menu(|ui| {
+                                                if ui.button(&self.text.edit_server).clicked() {
+                                                    pending_action =
+                                                        Some(UiAction::EditServer(idx));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button(&self.text.btn_delete).clicked() {
+                                                    pending_action =
+                                                        Some(UiAction::DeleteServer(idx));
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        });
+
+                                    ui.add_space(6.0);
+                                }
+                            });
 
                         if shown == 0 {
                             ui.label(
@@ -795,6 +1041,451 @@ impl eframe::App for LiteSshApp {
                         rect.y_range(),
                         Stroke::new(1.0, p.border),
                     );
+                });
+        }
+
+        if self.show_files {
+            egui::SidePanel::right("file_manager")
+                .default_width(340.0)
+                .min_width(260.0)
+                .max_width(520.0)
+                .resizable(true)
+                .frame(
+                    Frame::none()
+                        .fill(p.bg_sidebar)
+                        .inner_margin(Margin::same(12.0)),
+                )
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    ui.painter().vline(
+                        rect.left() - 12.0,
+                        rect.y_range(),
+                        Stroke::new(1.0, p.border),
+                    );
+
+                    let Some(active_idx) = self.active_tab else {
+                        ui.label(
+                            RichText::new(&self.text.fm_title)
+                                .color(p.text_primary)
+                                .strong()
+                                .size(14.5),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(&self.text.empty_subtitle)
+                                .color(p.text_secondary)
+                                .size(12.5),
+                        );
+                        return;
+                    };
+
+                    let fm_snap: FileManagerState = self
+                        .sessions
+                        .get(active_idx)
+                        .and_then(|s| s.fm_state.lock().ok().map(|g| g.clone()))
+                        .unwrap_or_default();
+
+                    if !fm_snap.initialized && !fm_snap.loading {
+                        if let Some(session) = self.sessions.get(active_idx) {
+                            session.send_sftp(SftpCommand::Init);
+                        }
+                    }
+
+                    if self.fm_last_session != Some(active_idx)
+                        || self.fm_last_synced_path != fm_snap.current_path
+                    {
+                        self.fm_path_input = fm_snap.current_path.clone();
+                        self.fm_last_synced_path = fm_snap.current_path.clone();
+                        self.fm_last_session = Some(active_idx);
+                    }
+
+                    let current_dir = if fm_snap.current_path.is_empty() {
+                        "/".to_string()
+                    } else {
+                        fm_snap.current_path.clone()
+                    };
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&self.text.fm_title)
+                                .color(p.text_primary)
+                                .strong()
+                                .size(14.5),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&self.text.fm_upload)
+                                            .color(p.accent_text)
+                                            .size(11.5),
+                                    )
+                                    .fill(p.accent)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(7.0)),
+                                )
+                                .clicked()
+                            {
+                                pending_action =
+                                    Some(UiAction::FmUploadDialog(active_idx, current_dir.clone()));
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&self.text.fm_new_folder).size(11.5),
+                                    )
+                                    .fill(p.bg_card)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .rounding(Rounding::same(7.0)),
+                                )
+                                .clicked()
+                            {
+                                pending_action =
+                                    Some(UiAction::FmOpenDialog(FmDialog::NewFolder {
+                                        parent_dir: current_dir.clone(),
+                                        name: String::new(),
+                                    }));
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&self.text.fm_new_file).size(11.5),
+                                    )
+                                    .fill(p.bg_card)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .rounding(Rounding::same(7.0)),
+                                )
+                                .clicked()
+                            {
+                                pending_action =
+                                    Some(UiAction::FmOpenDialog(FmDialog::NewFile {
+                                        parent_dir: current_dir.clone(),
+                                        name: String::new(),
+                                    }));
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(&self.text.fm_up).size(11.5))
+                                    .fill(p.bg_card)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .rounding(Rounding::same(7.0)),
+                            )
+                            .clicked()
+                        {
+                            let up = parent_remote_path(&current_dir);
+                            pending_action = Some(UiAction::FmNavigate(active_idx, up));
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(&self.text.fm_refresh).size(11.5))
+                                    .fill(p.bg_card)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .rounding(Rounding::same(7.0)),
+                            )
+                            .clicked()
+                        {
+                            pending_action =
+                                Some(UiAction::FmNavigate(active_idx, current_dir.clone()));
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(".*")
+                                        .color(if self.show_hidden_files {
+                                            p.accent_text
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .size(11.5),
+                                )
+                                .fill(if self.show_hidden_files {
+                                    p.accent
+                                } else {
+                                    p.bg_card
+                                })
+                                .stroke(Stroke::new(1.0, p.border))
+                                .rounding(Rounding::same(7.0)),
+                            )
+                            .clicked()
+                        {
+                            self.show_hidden_files = !self.show_hidden_files;
+                        }
+
+                        let path_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.fm_path_input)
+                                .font(FontId::monospace(12.0))
+                                .desired_width(f32::INFINITY),
+                        );
+                        if path_resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                            pending_action = Some(UiAction::FmNavigate(
+                                active_idx,
+                                self.fm_path_input.clone(),
+                            ));
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.fm_filter)
+                            .hint_text(&self.text.fm_filter)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+
+                    if let Some(busy) = &fm_snap.busy_message {
+                        ui.label(RichText::new(busy).color(p.warn).size(11.5));
+                        ui.add_space(4.0);
+                    } else if let Some(err) = &fm_snap.error {
+                        ui.label(RichText::new(err).color(p.err).size(11.5));
+                        ui.add_space(4.0);
+                    } else if let Some(notice) = &fm_snap.notice {
+                        ui.label(RichText::new(notice).color(p.ok).size(11.5));
+                        ui.add_space(4.0);
+                    }
+
+                    let filter = self.fm_filter.trim().to_lowercase();
+                    let mut next_hover: Option<usize> = None;
+                    let mut visible_count = 0usize;
+
+                    if fm_snap.loading && fm_snap.entries.is_empty() {
+                        ui.label(
+                            RichText::new(&self.text.fm_loading)
+                                .color(p.text_secondary)
+                                .size(12.0),
+                        );
+                    } else {
+                        let list_h = (ui.available_height() - 26.0).max(80.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("fm_entries_scroll")
+                            .max_height(list_h)
+                            .show(ui, |ui| {
+                                for (row_idx, entry) in fm_snap.entries.iter().enumerate() {
+                                    if !self.show_hidden_files && entry.name.starts_with('.') {
+                                        continue;
+                                    }
+                                    if !filter.is_empty()
+                                        && !entry.name.to_lowercase().contains(&filter)
+                                    {
+                                        continue;
+                                    }
+                                    visible_count += 1;
+
+                                    let is_hovered = self.fm_hovered_row == Some(row_idx);
+                                    let row_bg = if is_hovered {
+                                        p.bg_card_hover
+                                    } else {
+                                        p.bg_card
+                                    };
+                                    let row_border = if is_hovered { p.accent } else { p.border };
+
+                                    Frame::none()
+                                        .fill(row_bg)
+                                        .stroke(Stroke::new(1.0, row_border))
+                                        .rounding(Rounding::same(8.0))
+                                        .inner_margin(Margin::symmetric(8.0, 5.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            let row_resp = ui
+                                                .horizontal(|ui| {
+                                                    let badge = if entry.is_dir {
+                                                        "DIR"
+                                                    } else if entry.is_symlink {
+                                                        "LNK"
+                                                    } else {
+                                                        "FILE"
+                                                    };
+                                                    let badge_color = if entry.is_dir {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_secondary
+                                                    };
+
+                                                    ui.label(
+                                                        RichText::new(badge)
+                                                            .color(badge_color)
+                                                            .monospace()
+                                                            .strong()
+                                                            .size(10.0),
+                                                    );
+
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&entry.name)
+                                                                .color(p.text_primary)
+                                                                .size(12.5),
+                                                        )
+                                                        .truncate(),
+                                                    );
+
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let meta_str = if entry.is_dir {
+                                                                format!(
+                                                                    "{:03o}",
+                                                                    entry.permissions & 0o777
+                                                                )
+                                                            } else {
+                                                                format_size(entry.size)
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(meta_str)
+                                                                    .color(p.text_secondary)
+                                                                    .monospace()
+                                                                    .size(10.5),
+                                                            );
+                                                        },
+                                                    );
+                                                })
+                                                .response
+                                                .interact(egui::Sense::click());
+
+                                            if row_resp.hovered() {
+                                                next_hover = Some(row_idx);
+                                            }
+                                            if row_resp.clicked() {
+                                                if entry.is_dir {
+                                                    pending_action = Some(UiAction::FmNavigate(
+                                                        active_idx,
+                                                        entry.path.clone(),
+                                                    ));
+                                                } else {
+                                                    pending_action = Some(UiAction::FmOpenEditor(
+                                                        active_idx,
+                                                        entry.path.clone(),
+                                                        entry.name.clone(),
+                                                    ));
+                                                }
+                                            }
+
+                                            row_resp.context_menu(|ui| {
+                                                if entry.is_dir {
+                                                    if ui
+                                                        .button(&self.text.fm_cd_terminal)
+                                                        .clicked()
+                                                    {
+                                                        pending_action =
+                                                            Some(UiAction::FmCdTerminal(
+                                                                active_idx,
+                                                                entry.path.clone(),
+                                                            ));
+                                                        ui.close_menu();
+                                                    }
+                                                } else {
+                                                    if ui.button(&self.text.fm_edit).clicked() {
+                                                        pending_action =
+                                                            Some(UiAction::FmOpenEditor(
+                                                                active_idx,
+                                                                entry.path.clone(),
+                                                                entry.name.clone(),
+                                                            ));
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button(&self.text.fm_download).clicked() {
+                                                        pending_action =
+                                                            Some(UiAction::FmDownloadDialog(
+                                                                active_idx,
+                                                                entry.path.clone(),
+                                                                entry.name.clone(),
+                                                            ));
+                                                        ui.close_menu();
+                                                    }
+                                                }
+
+                                                if ui.button(&self.text.fm_copy_path).clicked() {
+                                                    pending_action = Some(UiAction::FmCopyPath(
+                                                        entry.path.clone(),
+                                                    ));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button(&self.text.fm_rename).clicked() {
+                                                    pending_action = Some(UiAction::FmOpenDialog(
+                                                        FmDialog::Rename {
+                                                            parent_dir: current_dir.clone(),
+                                                            old_path: entry.path.clone(),
+                                                            new_name: entry.name.clone(),
+                                                        },
+                                                    ));
+                                                    ui.close_menu();
+                                                }
+                                                ui.separator();
+                                                if ui
+                                                    .button(
+                                                        RichText::new(&self.text.btn_delete)
+                                                            .color(p.err),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pending_action = Some(UiAction::FmOpenDialog(
+                                                        FmDialog::ConfirmDelete {
+                                                            parent_dir: current_dir.clone(),
+                                                            path: entry.path.clone(),
+                                                            name: entry.name.clone(),
+                                                            is_dir: entry.is_dir,
+                                                        },
+                                                    ));
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        });
+
+                                    ui.add_space(4.0);
+                                }
+                            });
+
+                        if visible_count == 0 && !fm_snap.loading {
+                            ui.label(
+                                RichText::new(&self.text.fm_empty)
+                                    .color(p.text_secondary)
+                                    .size(12.0),
+                            );
+                        }
+                    }
+
+                    self.fm_hovered_row = next_hover;
+
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{visible_count} items  |  Drop files to upload"))
+                                    .color(p.text_secondary)
+                                    .size(10.5),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(&self.text.fm_cd_terminal)
+                                                    .color(p.accent)
+                                                    .size(10.5),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        pending_action = Some(UiAction::FmCdTerminal(
+                                            active_idx,
+                                            current_dir.clone(),
+                                        ));
+                                    }
+                                },
+                            );
+                        });
+                    });
                 });
         }
 
@@ -892,7 +1583,7 @@ impl eframe::App for LiteSshApp {
                     (((avail.y - banner_height).max(row_h) / row_h).floor() as u16).max(5);
                 session.resize(rows, cols);
 
-                if !self.show_modal && !self.show_palette && !ctx.wants_keyboard_input() {
+                if !self.any_overlay_open() && !ctx.wants_keyboard_input() {
                     let input = collect_input_bytes(ctx);
                     if input.copy_requested {
                         pending_action = Some(UiAction::CopySelection(active_idx));
@@ -909,7 +1600,13 @@ impl eframe::App for LiteSshApp {
                     }
 
                     let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
-                    if scroll_y.abs() > 0.1 {
+                    let pointer_in_term = ctx.input(|i| {
+                        i.pointer
+                            .hover_pos()
+                            .map(|pos| ui.max_rect().contains(pos))
+                            .unwrap_or(false)
+                    });
+                    if pointer_in_term && scroll_y.abs() > 0.1 {
                         let lines = (scroll_y / 20.0).round() as isize;
                         if lines > 0 {
                             session.scrollback = session.scrollback.saturating_add(lines as usize);
@@ -960,7 +1657,7 @@ impl eframe::App for LiteSshApp {
                     CellPos { row, col }
                 };
 
-                if !self.show_modal && !self.show_palette {
+                if !self.any_overlay_open() {
                     if term_resp.secondary_clicked() {
                         pending_action = Some(UiAction::PasteClipboard(active_idx));
                     } else if term_resp.drag_started_by(PointerButton::Primary) {
@@ -983,6 +1680,206 @@ impl eframe::App for LiteSshApp {
                     }
                 }
             });
+
+        if let Some(mut dialog) = self.fm_dialog.take() {
+            let mut keep_open = true;
+            let mut close_dialog = false;
+            let mut submit_cmd: Option<SftpCommand> = None;
+
+            let title = match &dialog {
+                FmDialog::NewFolder { .. } => self.text.fm_new_folder.clone(),
+                FmDialog::NewFile { .. } => self.text.fm_new_file.clone(),
+                FmDialog::Rename { .. } => self.text.fm_rename.clone(),
+                FmDialog::ConfirmDelete { .. } => self.text.btn_delete.clone(),
+            };
+
+            egui::Window::new(title)
+                .open(&mut keep_open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_min_width(300.0);
+                    match &mut dialog {
+                        FmDialog::NewFolder { parent_dir, name } => {
+                            ui.label(&self.text.fm_folder_name);
+                            let r = ui.add(
+                                egui::TextEdit::singleline(name).desired_width(f32::INFINITY),
+                            );
+                            let enter = r.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter));
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if enter || ui.button(&self.text.btn_save).clicked() {
+                                    submit_cmd = Some(SftpCommand::CreateDir {
+                                        parent_dir: parent_dir.clone(),
+                                        name: name.clone(),
+                                    });
+                                    close_dialog = true;
+                                }
+                                if ui.button(&self.text.btn_cancel).clicked() {
+                                    close_dialog = true;
+                                }
+                            });
+                        }
+                        FmDialog::NewFile { parent_dir, name } => {
+                            ui.label(&self.text.fm_file_name);
+                            let r = ui.add(
+                                egui::TextEdit::singleline(name).desired_width(f32::INFINITY),
+                            );
+                            let enter = r.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter));
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if enter || ui.button(&self.text.btn_save).clicked() {
+                                    submit_cmd = Some(SftpCommand::CreateFile {
+                                        parent_dir: parent_dir.clone(),
+                                        name: name.clone(),
+                                    });
+                                    close_dialog = true;
+                                }
+                                if ui.button(&self.text.btn_cancel).clicked() {
+                                    close_dialog = true;
+                                }
+                            });
+                        }
+                        FmDialog::Rename {
+                            parent_dir,
+                            old_path,
+                            new_name,
+                        } => {
+                            ui.label(&self.text.fm_new_name);
+                            let r = ui.add(
+                                egui::TextEdit::singleline(new_name).desired_width(f32::INFINITY),
+                            );
+                            let enter = r.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter));
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if enter || ui.button(&self.text.btn_save).clicked() {
+                                    submit_cmd = Some(SftpCommand::Rename {
+                                        parent_dir: parent_dir.clone(),
+                                        old_path: old_path.clone(),
+                                        new_name: new_name.clone(),
+                                    });
+                                    close_dialog = true;
+                                }
+                                if ui.button(&self.text.btn_cancel).clicked() {
+                                    close_dialog = true;
+                                }
+                            });
+                        }
+                        FmDialog::ConfirmDelete {
+                            parent_dir,
+                            path,
+                            name,
+                            is_dir,
+                        } => {
+                            ui.label(&self.text.fm_confirm_delete);
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(name.as_str()).monospace().strong());
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(&self.text.btn_delete)
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .fill(p.err)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(8.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    submit_cmd = Some(SftpCommand::Delete {
+                                        parent_dir: parent_dir.clone(),
+                                        path: path.clone(),
+                                        is_dir: *is_dir,
+                                    });
+                                    close_dialog = true;
+                                }
+                                if ui.button(&self.text.btn_cancel).clicked() {
+                                    close_dialog = true;
+                                }
+                            });
+                        }
+                    }
+                });
+
+            if let Some(cmd) = submit_cmd {
+                if let Some(active_idx) = self.active_tab {
+                    if let Some(session) = self.sessions.get(active_idx) {
+                        session.send_sftp(cmd);
+                    }
+                }
+            }
+            if keep_open && !close_dialog {
+                self.fm_dialog = Some(dialog);
+            }
+        }
+
+        if let Some(mut ed) = self.editor.take() {
+            let mut keep_open = true;
+            let mut close_ed = false;
+            let mut do_save = save_pressed;
+
+            egui::Window::new(format!("{}  -  {}", ed.name, ed.path))
+                .open(&mut keep_open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([640.0, 460.0])
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    let editor_h = (ui.available_height() - 40.0).max(160.0);
+                    egui::ScrollArea::both()
+                        .id_salt("file_editor_scroll")
+                        .max_height(editor_h)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut ed.content)
+                                    .font(FontId::monospace(13.0))
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(24),
+                            );
+                        });
+
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(&self.text.editor_save)
+                                        .color(p.accent_text)
+                                        .strong(),
+                                )
+                                .fill(p.accent)
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            do_save = true;
+                        }
+                        if ui.button(&self.text.editor_close).clicked() {
+                            close_ed = true;
+                        }
+                    });
+                });
+
+            if do_save {
+                if let Some(session) = self.sessions.get(ed.session_idx) {
+                    session.send_sftp(SftpCommand::WriteFile {
+                        parent_dir: ed.parent_dir.clone(),
+                        path: ed.path.clone(),
+                        content: ed.content.clone(),
+                    });
+                }
+            }
+
+            if keep_open && !close_ed {
+                self.editor = Some(ed);
+            }
+        }
 
         if self.show_palette {
             let mut close_palette = false;
@@ -1073,6 +1970,7 @@ impl eframe::App for LiteSshApp {
                                 );
                             } else {
                                 egui::ScrollArea::vertical()
+                                    .id_salt("palette_scroll")
                                     .max_height(210.0)
                                     .show(ui, |ui| {
                                         for snip in &matches {
