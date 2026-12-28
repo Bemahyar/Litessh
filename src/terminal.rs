@@ -214,7 +214,7 @@ pub fn extract_selected_text(parser: &mut vt100::Parser, selection: Selection) -
                     if txt.is_empty() {
                         line.push(' ');
                     } else {
-                        line.push_str(txt);
+                        line.push_str(&txt);
                     }
                 }
             }
