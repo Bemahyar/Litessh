@@ -3,108 +3,120 @@ use egui::{Color32, FontData, FontDefinitions, FontFamily, IconData, Rounding, S
 
 #[derive(Clone, Copy)]
 pub struct Palette {
-    pub bg_app: Color32,
+    pub bg_chrome: Color32,
     pub bg_sidebar: Color32,
-    pub bg_card: Color32,
-    pub bg_card_hover: Color32,
-    pub bg_tab_active: Color32,
     pub bg_terminal: Color32,
+    pub bg_surface: Color32,
+    pub bg_surface_hover: Color32,
+    pub bg_surface_active: Color32,
     pub bg_input: Color32,
-    pub bg_status: Color32,
+    pub divider: Color32,
     pub border: Color32,
-    pub border_subtle: Color32,
+    pub border_hover: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
+    pub text_muted: Color32,
     pub term_fg: Color32,
     pub cursor_bg: Color32,
     pub cursor_fg: Color32,
     pub selection_bg: Color32,
     pub accent: Color32,
     pub accent_soft: Color32,
+    pub accent_border: Color32,
     pub accent_text: Color32,
     pub ok: Color32,
     pub ok_soft: Color32,
     pub warn: Color32,
     pub err: Color32,
+    pub err_soft: Color32,
 }
 
 impl Palette {
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Black => Self {
-                bg_app: Color32::from_rgb(5, 5, 7),
-                bg_sidebar: Color32::from_rgb(9, 9, 12),
-                bg_card: Color32::from_rgb(16, 16, 21),
-                bg_card_hover: Color32::from_rgb(24, 24, 32),
-                bg_tab_active: Color32::from_rgb(20, 20, 27),
-                bg_terminal: Color32::from_rgb(0, 0, 0),
-                bg_input: Color32::from_rgb(13, 13, 18),
-                bg_status: Color32::from_rgb(6, 6, 9),
-                border: Color32::from_rgb(36, 36, 46),
-                border_subtle: Color32::from_rgb(23, 23, 30),
-                text_primary: Color32::from_rgb(242, 244, 248),
-                text_secondary: Color32::from_rgb(136, 140, 154),
-                term_fg: Color32::from_rgb(235, 238, 245),
-                cursor_bg: Color32::from_rgb(10, 132, 255),
+                bg_chrome: Color32::from_rgb(11, 11, 14),
+                bg_sidebar: Color32::from_rgb(15, 16, 20),
+                bg_terminal: Color32::from_rgb(7, 7, 9),
+                bg_surface: Color32::from_rgb(22, 23, 29),
+                bg_surface_hover: Color32::from_rgb(30, 32, 40),
+                bg_surface_active: Color32::from_rgb(37, 40, 52),
+                bg_input: Color32::from_rgb(18, 19, 25),
+                divider: Color32::from_rgb(31, 33, 43),
+                border: Color32::from_rgb(38, 41, 54),
+                border_hover: Color32::from_rgb(56, 61, 79),
+                text_primary: Color32::from_rgb(236, 238, 242),
+                text_secondary: Color32::from_rgb(142, 147, 164),
+                text_muted: Color32::from_rgb(91, 96, 112),
+                term_fg: Color32::from_rgb(230, 233, 240),
+                cursor_bg: Color32::from_rgb(91, 141, 239),
                 cursor_fg: Color32::from_rgb(255, 255, 255),
-                selection_bg: Color32::from_rgb(28, 66, 128),
-                accent: Color32::from_rgb(10, 132, 255),
-                accent_soft: Color32::from_rgb(15, 32, 58),
+                selection_bg: Color32::from_rgb(35, 62, 112),
+                accent: Color32::from_rgb(91, 141, 239),
+                accent_soft: Color32::from_rgb(23, 32, 52),
+                accent_border: Color32::from_rgb(52, 78, 128),
                 accent_text: Color32::from_rgb(255, 255, 255),
-                ok: Color32::from_rgb(48, 209, 88),
-                ok_soft: Color32::from_rgb(16, 42, 26),
-                warn: Color32::from_rgb(255, 214, 10),
-                err: Color32::from_rgb(255, 69, 58),
+                ok: Color32::from_rgb(52, 211, 153),
+                ok_soft: Color32::from_rgb(17, 41, 35),
+                warn: Color32::from_rgb(251, 191, 36),
+                err: Color32::from_rgb(248, 113, 113),
+                err_soft: Color32::from_rgb(46, 22, 26),
             },
             ThemeMode::Dark => Self {
-                bg_app: Color32::from_rgb(20, 22, 28),
-                bg_sidebar: Color32::from_rgb(24, 26, 34),
-                bg_card: Color32::from_rgb(31, 34, 44),
-                bg_card_hover: Color32::from_rgb(40, 44, 56),
-                bg_tab_active: Color32::from_rgb(36, 40, 52),
-                bg_terminal: Color32::from_rgb(14, 16, 21),
-                bg_input: Color32::from_rgb(26, 29, 38),
-                bg_status: Color32::from_rgb(18, 20, 26),
-                border: Color32::from_rgb(50, 54, 68),
-                border_subtle: Color32::from_rgb(38, 41, 53),
-                text_primary: Color32::from_rgb(240, 243, 249),
-                text_secondary: Color32::from_rgb(148, 156, 174),
-                term_fg: Color32::from_rgb(232, 236, 244),
-                cursor_bg: Color32::from_rgb(59, 130, 246),
+                bg_chrome: Color32::from_rgb(20, 24, 33),
+                bg_sidebar: Color32::from_rgb(24, 29, 39),
+                bg_terminal: Color32::from_rgb(17, 21, 29),
+                bg_surface: Color32::from_rgb(31, 38, 51),
+                bg_surface_hover: Color32::from_rgb(39, 48, 64),
+                bg_surface_active: Color32::from_rgb(47, 58, 77),
+                bg_input: Color32::from_rgb(26, 32, 44),
+                divider: Color32::from_rgb(36, 44, 59),
+                border: Color32::from_rgb(44, 53, 71),
+                border_hover: Color32::from_rgb(62, 74, 99),
+                text_primary: Color32::from_rgb(229, 233, 240),
+                text_secondary: Color32::from_rgb(148, 160, 184),
+                text_muted: Color32::from_rgb(99, 111, 136),
+                term_fg: Color32::from_rgb(226, 231, 240),
+                cursor_bg: Color32::from_rgb(108, 160, 246),
                 cursor_fg: Color32::from_rgb(255, 255, 255),
-                selection_bg: Color32::from_rgb(37, 84, 156),
-                accent: Color32::from_rgb(59, 130, 246),
-                accent_soft: Color32::from_rgb(26, 46, 78),
+                selection_bg: Color32::from_rgb(44, 72, 118),
+                accent: Color32::from_rgb(108, 160, 246),
+                accent_soft: Color32::from_rgb(31, 45, 70),
+                accent_border: Color32::from_rgb(64, 94, 146),
                 accent_text: Color32::from_rgb(255, 255, 255),
-                ok: Color32::from_rgb(34, 197, 94),
-                ok_soft: Color32::from_rgb(22, 52, 36),
-                warn: Color32::from_rgb(245, 158, 11),
-                err: Color32::from_rgb(239, 68, 68),
+                ok: Color32::from_rgb(74, 222, 128),
+                ok_soft: Color32::from_rgb(24, 51, 41),
+                warn: Color32::from_rgb(251, 191, 36),
+                err: Color32::from_rgb(248, 113, 113),
+                err_soft: Color32::from_rgb(56, 28, 34),
             },
             ThemeMode::Light => Self {
-                bg_app: Color32::from_rgb(244, 245, 248),
-                bg_sidebar: Color32::from_rgb(250, 250, 252),
-                bg_card: Color32::from_rgb(255, 255, 255),
-                bg_card_hover: Color32::from_rgb(240, 245, 255),
-                bg_tab_active: Color32::from_rgb(255, 255, 255),
+                bg_chrome: Color32::from_rgb(243, 244, 247),
+                bg_sidebar: Color32::from_rgb(248, 249, 251),
                 bg_terminal: Color32::from_rgb(255, 255, 255),
+                bg_surface: Color32::from_rgb(255, 255, 255),
+                bg_surface_hover: Color32::from_rgb(239, 242, 248),
+                bg_surface_active: Color32::from_rgb(229, 234, 244),
                 bg_input: Color32::from_rgb(255, 255, 255),
-                bg_status: Color32::from_rgb(242, 244, 248),
-                border: Color32::from_rgb(222, 226, 235),
-                border_subtle: Color32::from_rgb(235, 238, 245),
-                text_primary: Color32::from_rgb(20, 23, 31),
-                text_secondary: Color32::from_rgb(106, 114, 130),
+                divider: Color32::from_rgb(228, 231, 238),
+                border: Color32::from_rgb(220, 224, 233),
+                border_hover: Color32::from_rgb(196, 202, 216),
+                text_primary: Color32::from_rgb(17, 24, 39),
+                text_secondary: Color32::from_rgb(107, 114, 128),
+                text_muted: Color32::from_rgb(156, 163, 175),
                 term_fg: Color32::from_rgb(22, 26, 36),
-                cursor_bg: Color32::from_rgb(0, 122, 255),
+                cursor_bg: Color32::from_rgb(37, 99, 235),
                 cursor_fg: Color32::from_rgb(255, 255, 255),
-                selection_bg: Color32::from_rgb(191, 219, 254),
-                accent: Color32::from_rgb(0, 122, 255),
-                accent_soft: Color32::from_rgb(224, 238, 255),
+                selection_bg: Color32::from_rgb(219, 234, 254),
+                accent: Color32::from_rgb(37, 99, 235),
+                accent_soft: Color32::from_rgb(235, 242, 255),
+                accent_border: Color32::from_rgb(176, 204, 252),
                 accent_text: Color32::from_rgb(255, 255, 255),
-                ok: Color32::from_rgb(22, 163, 74),
-                ok_soft: Color32::from_rgb(220, 252, 231),
+                ok: Color32::from_rgb(16, 185, 129),
+                ok_soft: Color32::from_rgb(225, 248, 239),
                 warn: Color32::from_rgb(217, 119, 6),
                 err: Color32::from_rgb(220, 38, 38),
+                err_soft: Color32::from_rgb(254, 232, 232),
             },
         }
     }
@@ -176,16 +188,16 @@ pub fn build_window_icon() -> IconData {
             let dist = (dx * dx + dy * dy).sqrt();
             if dist <= 9.0 {
                 let mut color = if dist > 7.8 {
-                    [38u8, 38, 48, 255]
+                    [42u8, 46, 60, 255]
                 } else {
-                    [8u8, 8, 11, 255]
+                    [13u8, 14, 19, 255]
                 };
                 let d1 = seg_dist(fx, fy, 12.0, 16.0, 21.0, 24.0);
                 let d2 = seg_dist(fx, fy, 21.0, 24.0, 12.0, 32.0);
                 if d1.min(d2) <= 2.1 {
-                    color = [10, 132, 255, 255];
+                    color = [91, 141, 239, 255];
                 } else if (25..=36).contains(&x) && (29..=32).contains(&y) {
-                    color = [242, 244, 248, 255];
+                    color = [236, 238, 242, 255];
                 }
                 rgba.extend_from_slice(&color);
             } else {
@@ -209,51 +221,51 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
         Visuals::light()
     };
 
-    visuals.panel_fill = p.bg_app;
+    visuals.panel_fill = p.bg_chrome;
     visuals.window_fill = p.bg_sidebar;
     visuals.extreme_bg_color = p.bg_input;
-    visuals.faint_bg_color = p.bg_card;
+    visuals.faint_bg_color = p.bg_surface;
     visuals.override_text_color = Some(p.text_primary);
-    visuals.window_rounding = Rounding::same(14.0);
-    visuals.menu_rounding = Rounding::same(10.0);
+    visuals.window_rounding = Rounding::same(12.0);
+    visuals.menu_rounding = Rounding::same(9.0);
     visuals.window_stroke = Stroke::new(1.0, p.border);
     visuals.window_shadow.color = if mode.is_dark() {
-        Color32::from_black_alpha(150)
+        Color32::from_black_alpha(140)
     } else {
-        Color32::from_black_alpha(28)
+        Color32::from_black_alpha(26)
     };
     visuals.popup_shadow.color = visuals.window_shadow.color;
 
     visuals.selection.bg_fill = p.accent;
     visuals.selection.stroke = Stroke::new(1.0, p.accent_text);
 
-    visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
-    visuals.widgets.noninteractive.bg_fill = p.bg_card;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border_subtle);
+    visuals.widgets.noninteractive.rounding = Rounding::same(7.0);
+    visuals.widgets.noninteractive.bg_fill = p.bg_surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.divider);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
 
-    visuals.widgets.inactive.rounding = Rounding::same(8.0);
-    visuals.widgets.inactive.weak_bg_fill = p.bg_card;
-    visuals.widgets.inactive.bg_fill = p.bg_card;
+    visuals.widgets.inactive.rounding = Rounding::same(7.0);
+    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    visuals.widgets.inactive.bg_fill = p.bg_surface;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
 
-    visuals.widgets.hovered.rounding = Rounding::same(8.0);
-    visuals.widgets.hovered.weak_bg_fill = p.bg_card_hover;
-    visuals.widgets.hovered.bg_fill = p.bg_card_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.hovered.rounding = Rounding::same(7.0);
+    visuals.widgets.hovered.weak_bg_fill = p.bg_surface_hover;
+    visuals.widgets.hovered.bg_fill = p.bg_surface_hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_hover);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
 
-    visuals.widgets.active.rounding = Rounding::same(8.0);
-    visuals.widgets.active.weak_bg_fill = p.accent;
-    visuals.widgets.active.bg_fill = p.accent;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.accent_text);
+    visuals.widgets.active.rounding = Rounding::same(7.0);
+    visuals.widgets.active.weak_bg_fill = p.bg_surface_active;
+    visuals.widgets.active.bg_fill = p.bg_surface_active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent_border);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text_primary);
 
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
-        style.spacing.button_padding = egui::vec2(10.0, 5.5);
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.item_spacing = egui::vec2(6.0, 6.0);
         style.spacing.text_edit_width = 230.0;
         style.interaction.tooltip_delay = 0.35;
     });

@@ -6,6 +6,7 @@ pub struct TextConfig {
     pub servers: String,
     pub search_servers: String,
     pub add_server: String,
+    pub new_server_short: String,
     pub edit_server: String,
     pub no_servers: String,
     pub no_matches: String,
