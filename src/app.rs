@@ -3,7 +3,7 @@ use crate::i18n::TextConfig;
 use crate::sftp::{format_size, parent_remote_path, FileManagerState, SftpCommand};
 use crate::ssh::{SessionStatus, TerminalSession};
 use crate::terminal::{
-    build_layout_job, collect_input_bytes, extract_selected_text, word_selection_at, CellPos,
+    build_layout_job, collect_input_bytes, extract_selected_text, format_paste_bytes, word_selection_at, CellPos,
     Selection,
 };
 use crate::theme::{apply_theme, load_system_fonts, Palette};
@@ -425,8 +425,11 @@ impl LiteSshApp {
                                         parser.set_scrollback(0);
                                     }
                                 }
-                                let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-                                session.send_input(normalized.into_bytes());
+                                let bp = session.parser.lock().map(|p| p.screen().bracketed_paste()).unwrap_or(false);
+                                let bytes = format_paste_bytes(&text, bp);
+                                if !bytes.is_empty() {
+                                    session.send_input(bytes);
+                                }
                             }
                         }
                     }
@@ -1919,7 +1922,8 @@ impl eframe::App for LiteSshApp {
 
                 if !overlay_open && !ctx.wants_keyboard_input() {
                     let has_selection = session.selection.is_some();
-                    let input = collect_input_bytes(ctx, has_selection);
+                    let bp = session.parser.lock().map(|p| p.screen().bracketed_paste()).unwrap_or(false);
+                    let input = collect_input_bytes(ctx, has_selection, bp);
                     if input.copy_requested {
                         pending_action = Some(UiAction::CopySelection(active_idx));
                     }

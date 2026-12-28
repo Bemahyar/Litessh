@@ -288,7 +288,25 @@ fn ansi_color(color: vt100::Color, default: Color32, dark: bool) -> Color32 {
     }
 }
 
-pub fn collect_input_bytes(ctx: &egui::Context, has_selection: bool) -> TerminalInput {
+pub fn format_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    let trimmed = text.trim_end_matches(|c| c == '\r' || c == '\n');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let clean = trimmed.replace("\x1b[200~", "").replace("\x1b[201~", "");
+    let normalized = clean.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed_paste {
+        let mut out = Vec::with_capacity(normalized.len() + 12);
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(normalized.as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+        out
+    } else {
+        normalized.into_bytes()
+    }
+}
+
+pub fn collect_input_bytes(ctx: &egui::Context, has_selection: bool, bracketed_paste: bool) -> TerminalInput {
     let mut out = Vec::new();
     let mut copy_requested = false;
     let mut saw_copy_event = false;
@@ -304,8 +322,7 @@ pub fn collect_input_bytes(ctx: &egui::Context, has_selection: bool) -> Terminal
                 }
             }
             Event::Paste(text) => {
-                let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-                out.extend_from_slice(normalized.as_bytes());
+                out.extend_from_slice(&format_paste_bytes(&text, bracketed_paste));
             }
             Event::Key { key, pressed: true, modifiers: key_mod, .. } => {
                 if key_mod.ctrl && key_mod.shift && key == Key::C {
