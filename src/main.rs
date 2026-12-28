@@ -5,6 +5,7 @@ mod config;
 mod i18n;
 mod ssh;
 mod terminal;
+mod theme;
 
 use app::LiteSshApp;
 use i18n::TextConfig;
@@ -21,8 +22,8 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1020.0, 640.0])
-            .with_min_inner_size([640.0, 420.0]),
+            .with_inner_size([1080.0, 680.0])
+            .with_min_inner_size([680.0, 440.0]),
         ..Default::default()
     };
 

@@ -1,4 +1,5 @@
 use crate::config::{AuthMethod, ServerProfile};
+use crate::terminal::Selection;
 use async_trait::async_trait;
 use russh::client;
 use russh::ChannelMsg;
@@ -36,12 +37,13 @@ impl client::Handler for ClientHandler {
 }
 
 pub struct TerminalSession {
-    pub title: String,
+    pub profile: ServerProfile,
     pub parser: Arc<Mutex<vt100::Parser>>,
     pub status: Arc<Mutex<SessionStatus>>,
     pub tx: mpsc::UnboundedSender<SshCommand>,
     pub last_size: (u16, u16),
     pub scrollback: usize,
+    pub selection: Option<Selection>,
 }
 
 impl TerminalSession {
@@ -53,17 +55,17 @@ impl TerminalSession {
         rows: u16,
         cols: u16,
     ) -> Self {
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 2000)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 3000)));
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
         let (tx, rx) = mpsc::unbounded_channel::<SshCommand>();
 
         let parser_clone = Arc::clone(&parser);
         let status_clone = Arc::clone(&status);
-        let title = profile.name.clone();
+        let profile_clone = profile.clone();
 
         rt.spawn(async move {
             let result = run_session(
-                profile,
+                profile_clone,
                 secret,
                 rows,
                 cols,
@@ -86,13 +88,25 @@ impl TerminalSession {
         });
 
         Self {
-            title,
+            profile,
             parser,
             status,
             tx,
             last_size: (rows, cols),
             scrollback: 0,
+            selection: None,
         }
+    }
+
+    pub fn reconnect(&mut self, rt: &Handle, ctx: egui::Context, secret: String) {
+        self.disconnect();
+        let (rows, cols) = self.last_size;
+        let fresh = Self::connect(rt, ctx, self.profile.clone(), secret, rows, cols);
+        self.parser = fresh.parser;
+        self.status = fresh.status;
+        self.tx = fresh.tx;
+        self.scrollback = 0;
+        self.selection = None;
     }
 
     pub fn send_input(&self, data: Vec<u8>) {
@@ -104,6 +118,7 @@ impl TerminalSession {
             return;
         }
         self.last_size = (rows, cols);
+        self.selection = None;
         if let Ok(mut p) = self.parser.lock() {
             p.set_size(rows, cols);
         }

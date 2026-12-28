@@ -1,8 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use uuid::Uuid;
 
 const KEYRING_SERVICE: &str = "litessh";
+
+fn default_dark_mode() -> bool {
+    true
+}
+
+fn default_font_size() -> f32 {
+    14.0
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthMethod {
@@ -20,13 +29,65 @@ pub struct ServerProfile {
     pub auth: AuthMethod,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snippet {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default = "default_dark_mode")]
     pub dark_mode: bool,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default)]
     pub servers: Vec<ServerProfile>,
+    #[serde(default)]
+    pub snippets: Vec<Snippet>,
+    #[serde(default)]
+    pub snippets_initialized: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            dark_mode: true,
+            font_size: 14.0,
+            servers: Vec::new(),
+            snippets: Self::default_snippets(),
+            snippets_initialized: true,
+        }
+    }
 }
 
 impl AppConfig {
+    fn default_snippets() -> Vec<Snippet> {
+        vec![
+            Snippet {
+                id: Uuid::new_v4().to_string(),
+                name: "System Monitor".to_string(),
+                command: "htop".to_string(),
+            },
+            Snippet {
+                id: Uuid::new_v4().to_string(),
+                name: "Disk Usage".to_string(),
+                command: "df -h".to_string(),
+            },
+            Snippet {
+                id: Uuid::new_v4().to_string(),
+                name: "Memory Usage".to_string(),
+                command: "free -h".to_string(),
+            },
+            Snippet {
+                id: Uuid::new_v4().to_string(),
+                name: "Listening Ports".to_string(),
+                command: "ss -tulpn".to_string(),
+            },
+        ]
+    }
+
     fn file_path() -> PathBuf {
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
         base.join("litessh").join("servers.json")
@@ -35,14 +96,16 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::file_path();
         if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&content) {
+            if let Ok(mut cfg) = serde_json::from_str::<Self>(&content) {
+                cfg.font_size = cfg.font_size.clamp(11.0, 22.0);
+                if !cfg.snippets_initialized {
+                    cfg.snippets = Self::default_snippets();
+                    cfg.snippets_initialized = true;
+                }
                 return cfg;
             }
         }
-        Self {
-            dark_mode: true,
-            servers: Vec::new(),
-        }
+        Self::default()
     }
 
     pub fn save(&self) {
