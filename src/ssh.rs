@@ -47,6 +47,8 @@ pub struct TerminalSession {
     pub last_size: (u16, u16),
     pub scrollback: usize,
     pub selection: Option<Selection>,
+    pub anchor_cell: Option<crate::terminal::CellPos>,
+    pub last_auto_scroll: Option<std::time::Instant>,
 }
 
 impl TerminalSession {
@@ -58,7 +60,7 @@ impl TerminalSession {
         rows: u16,
         cols: u16,
     ) -> Self {
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 3000)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 10000)));
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
         let fm_state = Arc::new(Mutex::new(FileManagerState::default()));
         let (tx, rx) = mpsc::unbounded_channel::<SshCommand>();
@@ -105,6 +107,8 @@ impl TerminalSession {
             last_size: (rows, cols),
             scrollback: 0,
             selection: None,
+            anchor_cell: None,
+            last_auto_scroll: None,
         }
     }
 
@@ -119,6 +123,8 @@ impl TerminalSession {
         self.fm_state = fresh.fm_state;
         self.scrollback = 0;
         self.selection = None;
+        self.anchor_cell = None;
+        self.last_auto_scroll = None;
     }
 
     pub fn send_input(&self, data: Vec<u8>) {
@@ -135,6 +141,7 @@ impl TerminalSession {
         }
         self.last_size = (rows, cols);
         self.selection = None;
+        self.anchor_cell = None;
         if let Ok(mut p) = self.parser.lock() {
             p.set_size(rows, cols);
         }

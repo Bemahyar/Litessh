@@ -3,7 +3,7 @@ use egui::{Color32, Event, FontId, Key, TextFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellPos {
-    pub row: u16,
+    pub line: i32,
     pub col: u16,
 }
 
@@ -15,17 +15,17 @@ pub struct Selection {
 
 impl Selection {
     pub fn ordered(&self) -> (CellPos, CellPos) {
-        if (self.start.row, self.start.col) <= (self.end.row, self.end.col) {
+        if (self.start.line, self.start.col) <= (self.end.line, self.end.col) {
             (self.start, self.end)
         } else {
             (self.end, self.start)
         }
     }
 
-    pub fn contains(&self, row: u16, col: u16) -> bool {
+    pub fn contains(&self, line: i32, col: u16) -> bool {
         let (a, b) = self.ordered();
-        let pos = (row, col);
-        pos >= (a.row, a.col) && pos <= (b.row, b.col)
+        let pos = (line, col);
+        pos >= (a.line, a.col) && pos <= (b.line, b.col)
     }
 }
 
@@ -34,45 +34,40 @@ pub struct TerminalInput {
     pub copy_requested: bool,
 }
 
-pub fn word_selection_at(screen: &vt100::Screen, cell: CellPos) -> Option<Selection> {
+pub fn word_selection_at(screen: &vt100::Screen, row: u16, col: u16) -> Option<Selection> {
     let (rows, cols) = screen.size();
-    if cell.row >= rows || cell.col >= cols {
+    if row >= rows || col >= cols {
         return None;
     }
 
-    let is_word = |col: u16| -> bool {
+    let is_word = |c: u16| -> bool {
         screen
-            .cell(cell.row, col)
-            .map(|c| {
-                let s = c.contents();
+            .cell(row, c)
+            .map(|cell| {
+                let s = cell.contents();
                 !s.is_empty() && !s.chars().all(|ch| ch.is_whitespace())
             })
             .unwrap_or(false)
     };
 
-    if !is_word(cell.col) {
+    if !is_word(col) {
         return None;
     }
 
-    let mut start_col = cell.col;
+    let mut start_col = col;
     while start_col > 0 && is_word(start_col - 1) {
         start_col -= 1;
     }
 
-    let mut end_col = cell.col;
+    let mut end_col = col;
     while end_col + 1 < cols && is_word(end_col + 1) {
         end_col += 1;
     }
 
+    let line = (row as i32) - (screen.scrollback() as i32);
     Some(Selection {
-        start: CellPos {
-            row: cell.row,
-            col: start_col,
-        },
-        end: CellPos {
-            row: cell.row,
-            col: end_col,
-        },
+        start: CellPos { line, col: start_col },
+        end: CellPos { line, col: end_col },
     })
 }
 
@@ -92,9 +87,11 @@ pub fn build_layout_job(
 
     let (rows, cols) = screen.size();
     let (cur_row, cur_col) = screen.cursor_position();
-    let show_cursor = !screen.hide_cursor() && screen.scrollback() == 0;
+    let sb = screen.scrollback() as i32;
+    let show_cursor = !screen.hide_cursor() && sb == 0;
 
     for row in 0..rows {
+        let abs_line = (row as i32) - sb;
         let mut run_text = String::with_capacity(cols as usize);
         let mut run_fg = default_fg;
         let mut run_bg = default_bg;
@@ -115,7 +112,7 @@ pub fn build_layout_job(
             }
 
             if let Some(sel) = selection {
-                if sel.contains(row, col) {
+                if sel.contains(abs_line, col) {
                     bg = selection_bg;
                 }
             }
@@ -162,42 +159,72 @@ pub fn build_layout_job(
     job
 }
 
-pub fn extract_selected_text(screen: &vt100::Screen, selection: Selection) -> String {
-    let (rows, cols) = screen.size();
-    let (a, b) = selection.ordered();
-    let start_row = a.row.min(rows.saturating_sub(1));
-    let end_row = b.row.min(rows.saturating_sub(1));
-
-    let mut lines = Vec::new();
-    for row in start_row..=end_row {
-        let c_start = if row == start_row {
-            a.col.min(cols.saturating_sub(1))
-        } else {
-            0
-        };
-        let c_end = if row == end_row {
-            b.col.min(cols.saturating_sub(1))
-        } else {
-            cols.saturating_sub(1)
-        };
-
-        let mut line = String::new();
-        for col in c_start..=c_end {
-            if let Some(cell) = screen.cell(row, col) {
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                let txt = cell.contents();
-                if txt.is_empty() {
-                    line.push(' ');
-                } else {
-                    line.push_str(&txt);
-                }
-            }
-        }
-        lines.push(line.trim_end().to_string());
+pub fn extract_selected_text(parser: &mut vt100::Parser, selection: Selection) -> String {
+    let orig_sb = parser.screen().scrollback();
+    let (rows, cols) = parser.screen().size();
+    if rows == 0 || cols == 0 {
+        return String::new();
     }
 
+    let (a, b) = selection.ordered();
+    let max_line = (rows as i32) - 1;
+    let start_line = a.line.min(max_line);
+    let end_line = b.line.min(max_line);
+
+    let mut lines = Vec::new();
+    let mut cur_line = start_line;
+
+    while cur_line <= end_line {
+        let desired_sb = if cur_line < 0 { (-cur_line) as usize } else { 0 };
+        parser.set_scrollback(desired_sb);
+        let actual_sb = parser.screen().scrollback();
+        let screen = parser.screen();
+
+        let view_top = -(actual_sb as i32);
+        let view_bot = (rows as i32) - 1 - (actual_sb as i32);
+
+        if cur_line < view_top {
+            cur_line = view_top;
+            if cur_line > end_line {
+                break;
+            }
+        }
+
+        let chunk_end = end_line.min(view_bot);
+        for line_idx in cur_line..=chunk_end {
+            let row = (line_idx + actual_sb as i32) as u16;
+            let c_start = if line_idx == a.line {
+                a.col.min(cols.saturating_sub(1))
+            } else {
+                0
+            };
+            let c_end = if line_idx == b.line {
+                b.col.min(cols.saturating_sub(1))
+            } else {
+                cols.saturating_sub(1)
+            };
+
+            let mut line = String::new();
+            for col in c_start..=c_end {
+                if let Some(cell) = screen.cell(row, col) {
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let txt = cell.contents();
+                    if txt.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(txt);
+                    }
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+
+        cur_line = chunk_end + 1;
+    }
+
+    parser.set_scrollback(orig_sb);
     lines.join("\n")
 }
 
@@ -231,46 +258,14 @@ fn ansi_color(color: vt100::Color, default: Color32, dark: bool) -> Color32 {
         vt100::Color::Default => default,
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
         vt100::Color::Idx(idx) => match idx {
-            0 => if dark {
-                Color32::from_rgb(38, 40, 50)
-            } else {
-                Color32::from_rgb(30, 32, 40)
-            },
-            1 => if dark {
-                Color32::from_rgb(248, 113, 113)
-            } else {
-                Color32::from_rgb(206, 48, 44)
-            },
-            2 => if dark {
-                Color32::from_rgb(74, 222, 128)
-            } else {
-                Color32::from_rgb(22, 146, 68)
-            },
-            3 => if dark {
-                Color32::from_rgb(250, 204, 21)
-            } else {
-                Color32::from_rgb(176, 122, 10)
-            },
-            4 => if dark {
-                Color32::from_rgb(96, 165, 250)
-            } else {
-                Color32::from_rgb(29, 78, 216)
-            },
-            5 => if dark {
-                Color32::from_rgb(192, 132, 252)
-            } else {
-                Color32::from_rgb(147, 51, 234)
-            },
-            6 => if dark {
-                Color32::from_rgb(34, 211, 238)
-            } else {
-                Color32::from_rgb(8, 145, 178)
-            },
-            7 => if dark {
-                Color32::from_rgb(220, 224, 234)
-            } else {
-                Color32::from_rgb(96, 102, 118)
-            },
+            0 => if dark { Color32::from_rgb(38, 40, 50) } else { Color32::from_rgb(30, 32, 40) },
+            1 => if dark { Color32::from_rgb(248, 113, 113) } else { Color32::from_rgb(206, 48, 44) },
+            2 => if dark { Color32::from_rgb(74, 222, 128) } else { Color32::from_rgb(22, 146, 68) },
+            3 => if dark { Color32::from_rgb(250, 204, 21) } else { Color32::from_rgb(176, 122, 10) },
+            4 => if dark { Color32::from_rgb(96, 165, 250) } else { Color32::from_rgb(29, 78, 216) },
+            5 => if dark { Color32::from_rgb(192, 132, 252) } else { Color32::from_rgb(147, 51, 234) },
+            6 => if dark { Color32::from_rgb(34, 211, 238) } else { Color32::from_rgb(8, 145, 178) },
+            7 => if dark { Color32::from_rgb(220, 224, 234) } else { Color32::from_rgb(96, 102, 118) },
             8 => Color32::from_rgb(112, 118, 134),
             9 => Color32::from_rgb(252, 165, 165),
             10 => Color32::from_rgb(134, 239, 172),
@@ -278,16 +273,10 @@ fn ansi_color(color: vt100::Color, default: Color32, dark: bool) -> Color32 {
             12 => Color32::from_rgb(147, 197, 253),
             13 => Color32::from_rgb(216, 180, 254),
             14 => Color32::from_rgb(103, 232, 249),
-            15 => if dark {
-                Color32::from_rgb(248, 250, 252)
-            } else {
-                Color32::from_rgb(18, 20, 26)
-            },
+            15 => if dark { Color32::from_rgb(248, 250, 252) } else { Color32::from_rgb(18, 20, 26) },
             16..=231 => {
                 let v = idx - 16;
-                let r = v / 36;
-                let g = (v % 36) / 6;
-                let b = v % 6;
+                let (r, g, b) = (v / 36, (v % 36) / 6, v % 6);
                 let map = |n: u8| if n == 0 { 0 } else { 55 + n * 40 };
                 Color32::from_rgb(map(r), map(g), map(b))
             }
@@ -308,9 +297,7 @@ pub fn collect_input_bytes(ctx: &egui::Context, has_selection: bool) -> Terminal
 
     for event in events {
         match event {
-            Event::Copy => {
-                saw_copy_event = true;
-            }
+            Event::Copy => saw_copy_event = true,
             Event::Text(text) => {
                 if (!modifiers.ctrl || modifiers.alt) && !modifiers.command {
                     out.extend_from_slice(text.as_bytes());
@@ -320,12 +307,7 @@ pub fn collect_input_bytes(ctx: &egui::Context, has_selection: bool) -> Terminal
                 let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
                 out.extend_from_slice(normalized.as_bytes());
             }
-            Event::Key {
-                key,
-                pressed: true,
-                modifiers: key_mod,
-                ..
-            } => {
+            Event::Key { key, pressed: true, modifiers: key_mod, .. } => {
                 if key_mod.ctrl && key_mod.shift && key == Key::C {
                     copy_requested = true;
                     continue;
@@ -388,41 +370,17 @@ pub fn collect_input_bytes(ctx: &egui::Context, has_selection: bool) -> Terminal
         }
     }
 
-    TerminalInput {
-        bytes: out,
-        copy_requested,
-    }
+    TerminalInput { bytes: out, copy_requested }
 }
 
 fn key_to_ctrl_byte(key: Key) -> Option<u8> {
     let byte = match key {
-        Key::A => 1,
-        Key::B => 2,
-        Key::C => 3,
-        Key::D => 4,
-        Key::E => 5,
-        Key::F => 6,
-        Key::G => 7,
-        Key::H => 8,
-        Key::I => 9,
-        Key::J => 10,
-        Key::K => 11,
-        Key::L => 12,
-        Key::M => 13,
-        Key::N => 14,
-        Key::O => 15,
-        Key::P => 16,
-        Key::Q => 17,
-        Key::R => 18,
-        Key::S => 19,
-        Key::T => 20,
-        Key::U => 21,
-        Key::V => 22,
-        Key::W => 23,
-        Key::X => 24,
-        Key::Y => 25,
-        Key::Z => 26,
-        _ => return None,
+        Key::A => 1, Key::B => 2, Key::C => 3, Key::D => 4, Key::E => 5,
+        Key::F => 6, Key::G => 7, Key::H => 8, Key::I => 9, Key::J => 10,
+        Key::K => 11, Key::L => 12, Key::M => 13, Key::N => 14, Key::O => 15,
+        Key::P => 16, Key::Q => 17, Key::R => 18, Key::S => 19, Key::T => 20,
+        Key::U => 21, Key::V => 22, Key::W => 23, Key::X => 24, Key::Y => 25,
+        Key::Z => 26, _ => return None,
     };
     Some(byte)
 }

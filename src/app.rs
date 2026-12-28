@@ -406,8 +406,8 @@ impl LiteSshApp {
             UiAction::CopySelection(idx) => {
                 let extracted = self.sessions.get_mut(idx).and_then(|session| {
                     let sel = session.selection.take()?;
-                    let p = session.parser.lock().ok()?;
-                    Some(extract_selected_text(p.screen(), sel))
+                    let mut p = session.parser.lock().ok()?;
+                    Some(extract_selected_text(&mut p, sel))
                 });
                 if let Some(text) = extracted {
                     self.copy_to_system_clipboard(ctx, text);
@@ -1936,10 +1936,7 @@ impl eframe::App for LiteSshApp {
 
                     let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
                     let pointer_in_term = ctx.input(|i| {
-                        i.pointer
-                            .hover_pos()
-                            .map(|pos| ui.max_rect().contains(pos))
-                            .unwrap_or(false)
+                        i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()).map(|pos| ui.max_rect().contains(pos)).unwrap_or(false)
                     });
                     if pointer_in_term && scroll_y.abs() > 0.1 {
                         let lines = (scroll_y / 20.0).round() as isize;
@@ -1980,45 +1977,122 @@ impl eframe::App for LiteSshApp {
                 );
 
                 let origin = term_resp.rect.min;
-                let pos_to_cell = |pos: egui::Pos2| -> CellPos {
-                    let col = ((pos.x - origin.x) / char_w)
+                let actual_char_w = (term_resp.rect.width() / cols as f32).max(1.0);
+                let actual_row_h = (term_resp.rect.height() / rows as f32).max(1.0);
+                let to_row_col = |pos: egui::Pos2| -> (u16, u16) {
+                    let col = ((pos.x - origin.x) / actual_char_w)
                         .floor()
-                        .clamp(0.0, cols.saturating_sub(1) as f32)
-                        as u16;
-                    let row = ((pos.y - origin.y) / row_h)
+                        .clamp(0.0, cols.saturating_sub(1) as f32) as u16;
+                    let row = ((pos.y - origin.y) / actual_row_h)
                         .floor()
-                        .clamp(0.0, rows.saturating_sub(1) as f32)
-                        as u16;
-                    CellPos { row, col }
+                        .clamp(0.0, rows.saturating_sub(1) as f32) as u16;
+                    (row, col)
+                };
+                let to_cell = |pos: egui::Pos2, sb: usize| -> CellPos {
+                    let (row, col) = to_row_col(pos);
+                    CellPos {
+                        line: (row as i32) - (sb as i32),
+                        col,
+                    }
                 };
 
                 if !overlay_open {
+                    let shift_held = ctx.input(|i| i.modifiers.shift);
                     if term_resp.secondary_clicked() {
                         pending_action = Some(UiAction::PasteClipboard(active_idx));
                     } else if term_resp.double_clicked() {
                         if let Some(pos) = term_resp.interact_pointer_pos() {
-                            let cell = pos_to_cell(pos);
+                            let (row, col) = to_row_col(pos);
                             if let Ok(parser) = session.parser.lock() {
-                                session.selection = word_selection_at(parser.screen(), cell);
+                                session.selection = word_selection_at(parser.screen(), row, col);
+                                if let Some(sel) = session.selection {
+                                    session.anchor_cell = Some(sel.start);
+                                }
                             }
                         }
                     } else if term_resp.drag_started_by(PointerButton::Primary) {
                         if let Some(pos) = term_resp.interact_pointer_pos() {
-                            let cell = pos_to_cell(pos);
-                            session.selection = Some(Selection {
-                                start: cell,
-                                end: cell,
-                            });
+                            let cell = to_cell(pos, session.scrollback);
+                            if shift_held {
+                                let start = session
+                                    .selection
+                                    .map(|s| s.start)
+                                    .or(session.anchor_cell)
+                                    .unwrap_or(cell);
+                                session.selection = Some(Selection { start, end: cell });
+                            } else {
+                                session.anchor_cell = Some(cell);
+                                session.selection = Some(Selection { start: cell, end: cell });
+                            }
+                            session.last_auto_scroll = None;
                         }
                     } else if term_resp.dragged_by(PointerButton::Primary) {
-                        if let Some(pos) = term_resp.interact_pointer_pos() {
-                            let cell = pos_to_cell(pos);
+                        if let Some(pos) = ctx
+                            .input(|i| i.pointer.latest_pos())
+                            .or_else(|| term_resp.interact_pointer_pos())
+                        {
+                            let top_edge = term_resp.rect.top();
+                            let bot_edge = term_resp.rect.bottom();
+                            let mut scroll_dir: isize = 0;
+                            let mut scroll_step: usize = 1;
+
+                            if pos.y < top_edge {
+                                scroll_dir = 1;
+                                scroll_step = (((top_edge - pos.y) / actual_row_h).ceil() as usize).clamp(1, 5);
+                            } else if pos.y > bot_edge {
+                                scroll_dir = -1;
+                                scroll_step = (((pos.y - bot_edge) / actual_row_h).ceil() as usize).clamp(1, 5);
+                            }
+
+                            if scroll_dir != 0 {
+                                let ready = session
+                                    .last_auto_scroll
+                                    .map(|t| t.elapsed() >= std::time::Duration::from_millis(35))
+                                    .unwrap_or(true);
+                                if ready {
+                                    if scroll_dir > 0 {
+                                        session.scrollback = session.scrollback.saturating_add(scroll_step);
+                                    } else {
+                                        session.scrollback = session.scrollback.saturating_sub(scroll_step);
+                                    }
+                                    if let Ok(mut parser) = session.parser.lock() {
+                                        parser.set_scrollback(session.scrollback);
+                                        session.scrollback = parser.screen().scrollback();
+                                    }
+                                    session.last_auto_scroll = Some(std::time::Instant::now());
+                                    ctx.request_repaint();
+                                }
+                                ctx.request_repaint_after(std::time::Duration::from_millis(35));
+                            } else {
+                                session.last_auto_scroll = None;
+                            }
+
+                            let cell = to_cell(pos, session.scrollback);
                             if let Some(sel) = &mut session.selection {
                                 sel.end = cell;
+                            } else {
+                                let start = session.anchor_cell.unwrap_or(cell);
+                                session.selection = Some(Selection { start, end: cell });
                             }
                         }
                     } else if term_resp.clicked() {
-                        session.selection = None;
+                        if let Some(pos) = term_resp.interact_pointer_pos() {
+                            let cell = to_cell(pos, session.scrollback);
+                            if shift_held {
+                                let start = session
+                                    .selection
+                                    .map(|s| s.start)
+                                    .or(session.anchor_cell)
+                                    .unwrap_or(cell);
+                                session.selection = Some(Selection { start, end: cell });
+                            } else {
+                                session.anchor_cell = Some(cell);
+                                session.selection = None;
+                            }
+                        } else {
+                            session.selection = None;
+                        }
+                        session.last_auto_scroll = None;
                     }
                 }
             });
