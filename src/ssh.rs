@@ -1,0 +1,238 @@
+use crate::config::{AuthMethod, ServerProfile};
+use async_trait::async_trait;
+use russh::client;
+use russh::ChannelMsg;
+use russh_keys::key::PublicKey;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStatus {
+    Connecting,
+    Connected,
+    Disconnected(String),
+}
+
+pub enum SshCommand {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Disconnect,
+}
+
+struct ClientHandler;
+
+#[async_trait]
+impl client::Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &PublicKey,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+pub struct TerminalSession {
+    pub title: String,
+    pub parser: Arc<Mutex<vt100::Parser>>,
+    pub status: Arc<Mutex<SessionStatus>>,
+    pub tx: mpsc::UnboundedSender<SshCommand>,
+    pub last_size: (u16, u16),
+    pub scrollback: usize,
+}
+
+impl TerminalSession {
+    pub fn connect(
+        rt: &Handle,
+        ctx: egui::Context,
+        profile: ServerProfile,
+        secret: String,
+        rows: u16,
+        cols: u16,
+    ) -> Self {
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 2000)));
+        let status = Arc::new(Mutex::new(SessionStatus::Connecting));
+        let (tx, rx) = mpsc::unbounded_channel::<SshCommand>();
+
+        let parser_clone = Arc::clone(&parser);
+        let status_clone = Arc::clone(&status);
+        let title = profile.name.clone();
+
+        rt.spawn(async move {
+            let result = run_session(
+                profile,
+                secret,
+                rows,
+                cols,
+                Arc::clone(&parser_clone),
+                Arc::clone(&status_clone),
+                rx,
+                ctx.clone(),
+            )
+            .await;
+
+            let reason = match result {
+                Ok(()) => "Session closed".to_string(),
+                Err(err) => err,
+            };
+
+            if let Ok(mut st) = status_clone.lock() {
+                *st = SessionStatus::Disconnected(reason);
+            }
+            ctx.request_repaint();
+        });
+
+        Self {
+            title,
+            parser,
+            status,
+            tx,
+            last_size: (rows, cols),
+            scrollback: 0,
+        }
+    }
+
+    pub fn send_input(&self, data: Vec<u8>) {
+        let _ = self.tx.send(SshCommand::Input(data));
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        if self.last_size == (rows, cols) {
+            return;
+        }
+        self.last_size = (rows, cols);
+        if let Ok(mut p) = self.parser.lock() {
+            p.set_size(rows, cols);
+        }
+        let _ = self.tx.send(SshCommand::Resize { cols, rows });
+    }
+
+    pub fn disconnect(&self) {
+        let _ = self.tx.send(SshCommand::Disconnect);
+    }
+
+    pub fn status(&self) -> SessionStatus {
+        self.status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or(SessionStatus::Disconnected("Unknown".to_string()))
+    }
+}
+
+async fn run_session(
+    profile: ServerProfile,
+    secret: String,
+    rows: u16,
+    cols: u16,
+    parser: Arc<Mutex<vt100::Parser>>,
+    status: Arc<Mutex<SessionStatus>>,
+    mut rx: mpsc::UnboundedReceiver<SshCommand>,
+    ctx: egui::Context,
+) -> Result<(), String> {
+    let mut cfg = client::Config::default();
+    cfg.keepalive_interval = Some(Duration::from_secs(30));
+    cfg.keepalive_max = 3;
+
+    let addr = (profile.host.as_str(), profile.port);
+    let mut handle = tokio::time::timeout(
+        Duration::from_secs(15),
+        client::connect(Arc::new(cfg), addr, ClientHandler),
+    )
+    .await
+    .map_err(|_| "Connection timed out".to_string())?
+    .map_err(|e| format!("Connection failed: {e}"))?;
+
+    let authed = match &profile.auth {
+        AuthMethod::Password => handle
+            .authenticate_password(profile.username.clone(), secret.clone())
+            .await
+            .map_err(|e| format!("Auth error: {e}"))?,
+        AuthMethod::KeyFile { path } => {
+            let pass = if secret.is_empty() {
+                None
+            } else {
+                Some(secret.as_str())
+            };
+            let key_pair = russh_keys::load_secret_key(path, pass)
+                .map_err(|e| format!("Key load error: {e}"))?;
+            handle
+                .authenticate_publickey(profile.username.clone(), Arc::new(key_pair))
+                .await
+                .map_err(|e| format!("Key auth error: {e}"))?
+        }
+    };
+
+    if !authed {
+        return Err("Authentication rejected".to_string());
+    }
+
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("Channel open error: {e}"))?;
+
+    channel
+        .request_pty(
+            false,
+            "xterm-256color",
+            cols as u32,
+            rows as u32,
+            0,
+            0,
+            &[],
+        )
+        .await
+        .map_err(|e| format!("PTY request error: {e}"))?;
+
+    channel
+        .request_shell(false)
+        .await
+        .map_err(|e| format!("Shell request error: {e}"))?;
+
+    if let Ok(mut st) = status.lock() {
+        *st = SessionStatus::Connected;
+    }
+    ctx.request_repaint();
+
+    loop {
+        tokio::select! {
+            msg = channel.wait() => {
+                match msg {
+                    Some(ChannelMsg::Data { ref data })
+                    | Some(ChannelMsg::ExtendedData { ref data, .. }) => {
+                        if let Ok(mut p) = parser.lock() {
+                            p.process(data);
+                        }
+                        ctx.request_repaint();
+                    }
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            cmd = rx.recv() => {
+                match cmd {
+                    Some(SshCommand::Input(bytes)) => {
+                        if channel.data(&bytes[..]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(SshCommand::Resize { cols, rows }) => {
+                        let _ = channel.window_change(cols as u32, rows as u32, 0, 0).await;
+                    }
+                    Some(SshCommand::Disconnect) | None => {
+                        let _ = channel.eof().await;
+                        let _ = channel.close().await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
