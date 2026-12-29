@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use russh::client;
 use russh::ChannelMsg;
 use russh_keys::key::PublicKey;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -48,6 +48,8 @@ pub struct TerminalSession {
     pub last_size: (u16, u16),
     pub scrollback: usize,
     pub scroll_drift: Arc<AtomicUsize>,
+    pub pointer_holding: Arc<AtomicBool>,
+    pub right_click_armed: bool,
     pub wheel_accum: f32,
     pub auto_scroll_accum: f32,
     pub selection: Option<Selection>,
@@ -67,6 +69,7 @@ impl TerminalSession {
         let status = Arc::new(Mutex::new(SessionStatus::Connecting));
         let fm_state = Arc::new(Mutex::new(FileManagerState::default()));
         let scroll_drift = Arc::new(AtomicUsize::new(0));
+        let pointer_holding = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::unbounded_channel::<SshCommand>();
         let (sftp_tx, sftp_rx) = mpsc::unbounded_channel::<SftpCommand>();
 
@@ -74,6 +77,7 @@ impl TerminalSession {
         let status_clone = Arc::clone(&status);
         let fm_clone = Arc::clone(&fm_state);
         let drift_clone = Arc::clone(&scroll_drift);
+        let hold_clone = Arc::clone(&pointer_holding);
         let profile_clone = profile.clone();
 
         rt.spawn(async move {
@@ -88,6 +92,7 @@ impl TerminalSession {
                 sftp_rx,
                 fm_clone,
                 drift_clone,
+                hold_clone,
                 ctx.clone(),
             )
             .await;
@@ -113,6 +118,8 @@ impl TerminalSession {
             last_size: (rows, cols),
             scrollback: 0,
             scroll_drift,
+            pointer_holding,
+            right_click_armed: false,
             wheel_accum: 0.0,
             auto_scroll_accum: 0.0,
             selection: None,
@@ -131,6 +138,8 @@ impl TerminalSession {
         self.fm_state = fresh.fm_state;
         self.scrollback = 0;
         self.scroll_drift = fresh.scroll_drift;
+        self.pointer_holding = fresh.pointer_holding;
+        self.right_click_armed = false;
         self.wheel_accum = 0.0;
         self.auto_scroll_accum = 0.0;
         self.selection = None;
@@ -181,6 +190,7 @@ async fn run_session(
     sftp_rx: mpsc::UnboundedReceiver<SftpCommand>,
     fm_state: Arc<Mutex<FileManagerState>>,
     scroll_drift: Arc<AtomicUsize>,
+    pointer_holding: Arc<AtomicBool>,
     ctx: egui::Context,
 ) -> Result<(), String> {
     let mut cfg = client::Config::default();
@@ -264,20 +274,21 @@ async fn run_session(
                     | Some(ChannelMsg::ExtendedData { ref data, .. }) => {
                         if let Ok(mut p) = parser.lock() {
                             let prev_sb = p.screen().scrollback();
-                            if prev_sb > 0 {
-                                p.set_scrollback(usize::MAX);
-                                let prev_max = p.screen().scrollback();
-                                p.set_scrollback(prev_sb);
-                                p.process(data);
-                                p.set_scrollback(usize::MAX);
-                                let new_max = p.screen().scrollback();
-                                let delta = new_max.saturating_sub(prev_max);
+                            let hold = pointer_holding.load(Ordering::Relaxed);
+                            p.set_scrollback(usize::MAX);
+                            let prev_max = p.screen().scrollback();
+                            p.set_scrollback(prev_sb);
+                            p.process(data);
+                            p.set_scrollback(usize::MAX);
+                            let new_max = p.screen().scrollback();
+                            let delta = new_max.saturating_sub(prev_max);
+                            if prev_sb > 0 || hold {
                                 p.set_scrollback((prev_sb + delta).min(new_max));
-                                if delta > 0 {
-                                    scroll_drift.fetch_add(delta, Ordering::Relaxed);
-                                }
                             } else {
-                                p.process(data);
+                                p.set_scrollback(0);
+                            }
+                            if delta > 0 {
+                                scroll_drift.fetch_add(delta, Ordering::Relaxed);
                             }
                         }
                         ctx.request_repaint();

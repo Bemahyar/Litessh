@@ -719,7 +719,7 @@ impl eframe::App for LiteSshApp {
 
         egui::TopBottomPanel::top("top_bar")
             .exact_height(42.0)
-            .show_separator_line(true)
+            .show_separator_line(false)
             .frame(
                 Frame::none()
                     .fill(p.bg_chrome)
@@ -770,12 +770,7 @@ impl eframe::App for LiteSshApp {
                                                 Stroke::NONE
                                             };
 
-                                            Frame::none()
-                                                .fill(tab_bg)
-                                                .stroke(tab_stroke)
-                                                .rounding(Rounding::same(7.0))
-                                                .inner_margin(Margin::symmetric(10.0, 0.0))
-                                                .show(ui, |ui| {
+                                            crate::theme::squircle_card(ui, 8.0, tab_bg, tab_stroke, Margin::symmetric(10.0, 0.0), |ui| {
                                                     ui.set_height(26.0);
                                                     ui.horizontal_centered(|ui| {
                                                         let (dot_rect, _) = ui.allocate_exact_size(
@@ -895,7 +890,7 @@ impl eframe::App for LiteSshApp {
 
         egui::TopBottomPanel::bottom("status_bar")
             .exact_height(30.0)
-            .show_separator_line(true)
+            .show_separator_line(false)
             .frame(
                 Frame::none()
                     .fill(p.bg_chrome)
@@ -1030,17 +1025,21 @@ impl eframe::App for LiteSshApp {
                 .map(|s| s.profile.id.clone());
 
             egui::SidePanel::left("sidebar")
-                .default_width(250.0)
-                .min_width(210.0)
-                .max_width(340.0)
+                .default_width(262.0)
+                .min_width(220.0)
+                .max_width(350.0)
                 .resizable(true)
-                .show_separator_line(true)
+                .show_separator_line(false)
                 .frame(
                     Frame::none()
-                        .fill(p.bg_sidebar)
-                        .inner_margin(Margin::symmetric(12.0, 12.0)),
+                        .fill(p.bg_chrome)
+                        .inner_margin(Margin { left: 8.0, right: 4.0, top: 4.0, bottom: 4.0 }),
                 )
                 .show(ctx, |ui| {
+                    let panel_card_rect = ui.available_rect_before_wrap();
+                    crate::theme::draw_squircle(ui.painter(), panel_card_rect, 12.0, p.bg_sidebar, Stroke::new(1.0, p.border));
+                    let inner_rect = panel_card_rect.shrink2(Vec2::splat(12.0));
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect).layout(Layout::top_down(egui::Align::LEFT)), |ui| {
                     ui.horizontal(|ui| {
                         ui.set_height(26.0);
                         ui.label(
@@ -1151,26 +1150,17 @@ impl eframe::App for LiteSshApp {
                                     };
 
                                     let painter = ui.painter();
-                                    painter.rect(
-                                        card_rect,
-                                        Rounding::same(9.0),
-                                        card_bg,
-                                        Stroke::new(1.0, card_border),
-                                    );
+                                    crate::theme::draw_squircle(painter, card_rect, 10.0, card_bg, Stroke::new(1.0, card_border));
 
                                     let avatar_rect = Rect::from_min_size(
                                         pos2(card_rect.left() + 10.0, card_rect.center().y - 16.0),
                                         Vec2::splat(32.0),
                                     );
-                                    painter.rect_filled(
-                                        avatar_rect,
-                                        Rounding::same(8.0),
-                                        if is_selected {
+                                    crate::theme::draw_squircle(painter, avatar_rect, 8.0, if is_selected {
                                             p.accent_soft
                                         } else {
                                             p.bg_chrome
-                                        },
-                                    );
+                                        }, Stroke::NONE);
                                     painter.text(
                                         avatar_rect.center(),
                                         egui::Align2::CENTER_CENTER,
@@ -1296,22 +1286,28 @@ impl eframe::App for LiteSshApp {
                             );
                         }
                     }
+                
+                    });
                 });
         }
 
         if self.show_files {
             egui::SidePanel::right("file_manager")
-                .default_width(340.0)
-                .min_width(270.0)
-                .max_width(520.0)
+                .default_width(376.0)
+                .min_width(296.0)
+                .max_width(560.0)
                 .resizable(true)
-                .show_separator_line(true)
+                .show_separator_line(false)
                 .frame(
                     Frame::none()
-                        .fill(p.bg_sidebar)
-                        .inner_margin(Margin::symmetric(12.0, 12.0)),
+                        .fill(p.bg_chrome)
+                        .inner_margin(Margin { left: 4.0, right: 8.0, top: 4.0, bottom: 4.0 }),
                 )
                 .show(ctx, |ui| {
+                    let fm_card_rect = ui.available_rect_before_wrap();
+                    crate::theme::draw_squircle(ui.painter(), fm_card_rect, 12.0, p.bg_sidebar, Stroke::new(1.0, p.border));
+                    let inner_rect = fm_card_rect.shrink2(Vec2::splat(12.0));
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect).layout(Layout::top_down(egui::Align::LEFT)), |ui| {
                     let Some(active_idx) = self.active_tab else {
                         ui.label(
                             RichText::new(&self.text.fm_title)
@@ -1752,6 +1748,8 @@ impl eframe::App for LiteSshApp {
                             });
                         });
                     });
+                
+                    });
                 });
         }
 
@@ -1761,28 +1759,28 @@ impl eframe::App for LiteSshApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
-                    .fill(p.bg_terminal)
-                    .inner_margin(Margin::symmetric(18.0, 14.0)),
+                    .fill(p.bg_chrome)
+                    .inner_margin(Margin {
+                        left: if self.show_sidebar { 4.0 } else { 8.0 },
+                        right: if self.show_files { 4.0 } else { 8.0 },
+                        top: 4.0,
+                        bottom: 4.0,
+                    }),
             )
             .show(ctx, |ui| {
+                let term_card_rect = ui.available_rect_before_wrap();
+                crate::theme::draw_squircle(ui.painter(), term_card_rect, 14.0, p.bg_terminal, Stroke::new(1.0, p.border));
+                let inner_rect = term_card_rect.shrink2(Vec2::new(14.0, 12.0));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect).layout(Layout::top_down(egui::Align::LEFT)), |ui| {
                 let Some(active_idx) = self.active_tab else {
                     ui.vertical_centered(|ui| {
                         ui.add_space((ui.available_height() * 0.20).max(24.0));
-                        Frame::none()
-                            .fill(p.bg_sidebar)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .rounding(Rounding::same(14.0))
-                            .inner_margin(Margin::symmetric(28.0, 26.0))
-                            .show(ui, |ui| {
+                        crate::theme::squircle_card(ui, 16.0, p.bg_sidebar, Stroke::new(1.0, p.border), Margin::symmetric(28.0, 26.0), |ui| {
                                 ui.set_width(360.0);
                                 ui.vertical_centered(|ui| {
                                     let (badge_rect, _) =
                                         ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                                    ui.painter().rect_filled(
-                                        badge_rect,
-                                        Rounding::same(11.0),
-                                        p.accent_soft,
-                                    );
+                                    crate::theme::draw_squircle(ui.painter(), badge_rect, 11.0, p.accent_soft, Stroke::NONE);
                                     ui.painter().text(
                                         badge_rect.center(),
                                         egui::Align2::CENTER_CENTER,
@@ -1875,12 +1873,7 @@ impl eframe::App for LiteSshApp {
                 let mut banner_height = 0.0;
                 if let SessionStatus::Disconnected(reason) = &status {
                     banner_height = 42.0;
-                    Frame::none()
-                        .fill(p.err_soft)
-                        .stroke(Stroke::new(1.0, p.err))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(12.0, 6.0))
-                        .show(ui, |ui| {
+                    crate::theme::squircle_card(ui, 10.0, p.err_soft, Stroke::new(1.0, p.err), Margin::symmetric(12.0, 6.0), |ui| {
                             ui.horizontal_centered(|ui| {
                                 ui.label(
                                     RichText::new(format!(
@@ -1967,17 +1960,56 @@ impl eframe::App for LiteSshApp {
                     }
                 };
 
-                let (scroll_y, shift_held, primary_down, latest_pos, dt, pg_up, pg_dn) = ctx.input(|i| {
+                let (
+                    scroll_y,
+                    shift_held,
+                    primary_down,
+                    sec_pressed,
+                    sec_released,
+                    sec_down,
+                    latest_pos,
+                    dt,
+                    pg_up,
+                    pg_dn,
+                ) = ctx.input(|i| {
                     (
                         i.raw_scroll_delta.y,
                         i.modifiers.shift,
                         i.pointer.primary_down(),
+                        i.pointer.button_pressed(PointerButton::Secondary),
+                        i.pointer.button_released(PointerButton::Secondary),
+                        i.pointer.secondary_down(),
                         i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()),
                         i.stable_dt.clamp(0.001, 0.05),
                         i.modifiers.shift && i.key_pressed(egui::Key::PageUp),
                         i.modifiers.shift && i.key_pressed(egui::Key::PageDown),
                     )
                 });
+
+                let pointer_in_term = latest_pos
+                    .map(|pos| term_card_rect.contains(pos))
+                    .unwrap_or(false);
+                if overlay_open {
+                    session.right_click_armed = false;
+                } else {
+                    if sec_pressed && pointer_in_term {
+                        session.right_click_armed = true;
+                    }
+                    if sec_released {
+                        if session.right_click_armed && pointer_in_term {
+                            pending_action = Some(UiAction::PasteClipboard(active_idx));
+                        }
+                        session.right_click_armed = false;
+                    } else if !sec_down {
+                        session.right_click_armed = false;
+                    }
+                }
+                session.pointer_holding.store(
+                    !overlay_open
+                        && ((primary_down && (pointer_in_term || session.selection.is_some()))
+                            || session.right_click_armed),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
 
                 if !overlay_open && !ctx.wants_keyboard_input() {
                     if pg_up || pg_dn {
@@ -2015,10 +2047,7 @@ impl eframe::App for LiteSshApp {
                         session.send_input(input.bytes);
                     }
 
-                    let in_term = latest_pos
-                        .map(|pos| avail_rect.contains(pos))
-                        .unwrap_or(false);
-                    if in_term && scroll_y.abs() > 0.01 {
+                    if pointer_in_term && scroll_y.abs() > 0.01 {
                         let lines_per_px = if shift_held { 0.35 } else { 0.16 };
                         session.wheel_accum += scroll_y * lines_per_px;
                         let whole = session.wheel_accum.trunc() as isize;
@@ -2101,9 +2130,7 @@ impl eframe::App for LiteSshApp {
                     .on_hover_cursor(egui::CursorIcon::Text);
 
                 if !overlay_open {
-                    if term_resp.secondary_clicked() {
-                        pending_action = Some(UiAction::PasteClipboard(active_idx));
-                    } else if term_resp.double_clicked() {
+                    if term_resp.double_clicked() {
                         if let Some(pos) = term_resp.interact_pointer_pos() {
                             let (row, col) = to_row_col(pos);
                             if let Ok(parser) = session.parser.lock() {
@@ -2210,6 +2237,8 @@ impl eframe::App for LiteSshApp {
                 };
                 let galley = ui.fonts(|f| f.layout_job(job));
                 ui.painter_at(term_viewport).galley(term_viewport.min, galley, p.term_fg);
+            
+                });
             });
 
         if open_new_server_modal {
@@ -2221,12 +2250,7 @@ impl eframe::App for LiteSshApp {
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    Frame::none()
-                        .fill(p.bg_sidebar)
-                        .stroke(Stroke::new(1.5, p.accent))
-                        .rounding(Rounding::same(12.0))
-                        .inner_margin(Margin::symmetric(28.0, 20.0))
-                        .show(ui, |ui| {
+                    crate::theme::squircle_card(ui, 14.0, p.bg_sidebar, Stroke::new(1.5, p.accent), Margin::symmetric(28.0, 20.0), |ui| {
                             ui.label(
                                 RichText::new(&self.text.drop_upload_hint)
                                     .color(p.text_primary)
@@ -2441,12 +2465,7 @@ impl eframe::App for LiteSshApp {
                 .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 52.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    Frame::none()
-                        .fill(p.bg_sidebar)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .rounding(Rounding::same(12.0))
-                        .inner_margin(Margin::same(14.0))
-                        .show(ui, |ui| {
+                    crate::theme::squircle_card(ui, 14.0, p.bg_sidebar, Stroke::new(1.0, p.border), Margin::same(14.0), |ui| {
                             ui.set_width(460.0);
 
                             ui.horizontal(|ui| {
@@ -2542,12 +2561,7 @@ impl eframe::App for LiteSshApp {
                                                 Sense::click(),
                                             );
                                             let hov = r.hovered() || ui.rect_contains_pointer(del_r);
-                                            ui.painter().rect(
-                                                rect,
-                                                Rounding::same(8.0),
-                                                if hov { p.bg_surface_hover } else { p.bg_surface },
-                                                Stroke::new(1.0, p.border),
-                                            );
+                                            crate::theme::draw_squircle(ui.painter(), rect, 8.0, if hov { p.bg_surface_hover } else { p.bg_surface }, Stroke::new(1.0, p.border));
 
                                             let txt_r = Rect::from_min_max(
                                                 pos2(rect.left() + 10.0, rect.center().y - 15.0),
